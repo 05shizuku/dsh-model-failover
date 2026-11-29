@@ -150,6 +150,19 @@ function offloadOldestImagesToLimit(session, maxImages) {
   session.append("image/offload", { targets });
   return excess;
 }
+
+/**
+ * 按 agentId 拿会话并剥图（request-error 与 agent/error 两处共用）。
+ * @param ctx 宿主上下文（apply 闭包里的那个，能 get("sessions")）
+ * @returns 实际剥掉的张数（0 = 没拿到会话 / 没得剥）
+ */
+function tryOffloadImagesForAgent(ctx, agent, maxImages) {
+  const sessions = ctx?.get?.("sessions") ?? null;
+  const session =
+    sessions && typeof sessions.get === "function" ? sessions.get(agent?.id ?? "") : null;
+  if (!session) return 0;
+  return offloadOldestImagesToLimit(session, maxImages);
+}
 /**
  * 把 config 收拾成内部形状（不引 schemastery，零依赖）。
  * @param {Record<string, unknown>} raw
@@ -415,7 +428,7 @@ export function apply(ctx, rawConfig = {}) {
   function stateFor(id, turn) {
     let st = agents.get(id);
     if (!st) {
-      st = { turn, baseRoute: undefined, currentRoute: undefined, override: undefined, tried: new Set(), switches: 0 };
+      st = { turn, baseRoute: undefined, currentRoute: undefined, override: undefined, tried: new Set(), switches: 0, offloadRetried: false };
       agents.set(id, st);
       if (agents.size > AGENT_CAP) {
         const oldest = agents.keys().next().value;
@@ -426,6 +439,7 @@ export function apply(ctx, rawConfig = {}) {
       st.turn = turn;
       st.tried = new Set();
       st.switches = 0;
+      st.offloadRetried = false; // 新回合重新获得一次「剥图后同模型自动重试」的额度
     }
     return st;
   }
@@ -465,7 +479,8 @@ export function apply(ctx, rawConfig = {}) {
    * 整组排除的、当前这条；熔断没到期的也跳过——但全都歇着时挑第一个歇着的
    * 赌一把（留端点恢复机会），总好过直接放弃。
    */
-  async function pickCandidate(st, from, cfg) {
+  async function pickCandidate(st, from, cfg, opts = {}) {
+    const sameModelOnly = opts.sameModelOnly === true; // 内容筛救援用：只挑「同一个模型换 provider」——换 key 后剥了图的请求有活路，换模型就不教而诛
     const now = Date.now();
     let breakerFallback;
     const eligible = (cand, why) => {
@@ -481,6 +496,7 @@ export function apply(ctx, rawConfig = {}) {
     };
     for (const cand of cfg.chain) {
       if (cand.provider === from.provider && cand.model === from.model) continue;
+      if (sameModelOnly && cand.model !== from.model) continue;
       if (!eligible(cand, "chain")) continue;
       return { ...cand, why: "chain" };
     }
@@ -495,6 +511,9 @@ export function apply(ctx, rawConfig = {}) {
       }
     }
     if (breakerFallback) {
+      /* 内容筛救援不赌熔断中的源：连续 422 的回合再撞一个刚打过的端点只会体验更差，
+       * 直接交给 contentFallback 终点兜底（普通失败仍赌——端点可能自己好了）。 */
+      if (sameModelOnly) return undefined;
       log(
         `${routeLabel(breakerFallback)} 还在熔断里（${breakerFallback.breakerCode}，歇到 ` +
           `${new Date(breakerFallback.breakerUntil).toLocaleTimeString()}），但没有活着的备选，赌一把照试`
@@ -562,13 +581,48 @@ export function apply(ctx, rawConfig = {}) {
       }
       let cand;
       if (screening) {
-        /* 内容审查是"这段内容在这个端点不让过"，换同批免费中转大概率一样，
-         * 直接在第一步就跳到官方兜底通道，别让用户为每个免费端点重发一次。 */
-        cand = { ...cfg.contentFallback, why: "content-fallback" };
-        log(
-          `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}），` +
-            `同批免费端点大概率同样拒绝，直接切官方兜底 ${routeLabel(cand)}`
-        );
+        /* 三段式救援（2026-11-29 定案）：
+         * ① 剥旧图 + 同模型自动重试——图多被筛是主因（NIM 内容筛对图片数量敏感：
+         *    5 张 200 / 14 张 422，2MB 纯文本 200），剥完原样重发大概率过。
+         *    {kind:"retry"} 是 loop 级同模型重发（不改路由，不违反 selection 守卫），
+         *    用户无感。每回合只自动重试一次，防循环。
+         * ② 重试仍 422（或图已在上限内）→ 同模型换源：筛按端点，剥了图换个 key 有活路；
+         *    select 写会话持久选择，本回合按错误结束、重发即跑在新源上。
+         * ③ 链上没有可用的同模型备源 → contentFallback（官方 deepseek）终点兜底。 */
+        if (cfg.imageOffload?.enabled && !st.offloadRetried) {
+          let removed = 0;
+          try {
+            removed = tryOffloadImagesForAgent(ctx, agent, cfg.imageOffload.maxImages);
+          } catch (imageError) {
+            warn(`图片剥离失败（${imageError?.message ?? imageError}），跳过自动重试`);
+          }
+          if (removed > 0) {
+            st.offloadRetried = true;
+            breakers.delete(pairKey(from.provider, from.model)); // 剥图解决了，端点本身没坏，别让它白歇 5 分钟
+            warn(
+              `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}）——` +
+                `按图片上限 ${cfg.imageOffload.maxImages} 张剥掉最旧的 ${removed} 张（账本不动，请求里换占位），` +
+                `自动用原模型重试一遍`
+            );
+            return { kind: "retry" };
+          }
+        }
+        /* ② 同模型换源：剥图后换个 key 有活路。 */
+        const sameModelAlt = await pickCandidate(st, from, cfg, { sameModelOnly: true });
+        if (sameModelAlt) {
+          cand = { ...sameModelAlt, why: "content-fallback-same-model" };
+          log(
+            `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}），剥图后仍被筛——` +
+              `切同模型的另一个源 ${routeLabel(cand)}`
+          );
+        } else {
+          /* ③ 没有可用的同模型备源 → 官方兜底。 */
+          cand = { ...cfg.contentFallback, why: "content-fallback" };
+          log(
+            `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}），` +
+              `没有可用的同模型备源，切官方兜底 ${routeLabel(cand)}`
+          );
+        }
       } else {
         cand = await pickCandidate(st, from, cfg);
       }
@@ -661,19 +715,14 @@ export function apply(ctx, rawConfig = {}) {
        * dsh-compaction-image-offload 同一套），账本不动、只在请求里换占位。 */
       if (cfg.imageOffload?.enabled) {
         try {
-          const sessions = safeGet("sessions");
-          const session =
-            sessions && typeof sessions.get === "function" ? sessions.get(agent?.id ?? "") : null;
-          if (session) {
-            const removed = offloadOldestImagesToLimit(session, cfg.imageOffload.maxImages);
-            if (removed > 0) {
-              warn(
-                `${routeLabel(from)} 的内容被上游内容审查拒绝（${failure.code}）——` +
-                  `按图片上限 ${cfg.imageOffload.maxImages} 张剥掉最旧的 ${removed} 张（账本不动，请求里换占位）；` +
-                  `重发这条消息即跑在原模型上`
-              );
-              return;
-            }
+          const removed = tryOffloadImagesForAgent(ctx, agent, cfg.imageOffload.maxImages);
+          if (removed > 0) {
+            warn(
+              `${routeLabel(from)} 的内容被上游内容审查拒绝（${failure.code}）——` +
+                `按图片上限 ${cfg.imageOffload.maxImages} 张剥掉最旧的 ${removed} 张（账本不动，请求里换占位）；` +
+                `重发这条消息即跑在原模型上`
+            );
+            return;
           }
         } catch (imageError) {
           warn(`图片剥离失败（${imageError?.message ?? imageError}），退回切模型兜底`);

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * dsh-model-failover 单测：假 ctx 复现 waterfall 洋葱，验证决策与状态机。
  * v0.3.2 契约（适配 DSH 2.0.23-next 的新守卫）：
  * - agent/request 只记账、绝不改写提案（改写一格就被守卫拒收整个回合）；
@@ -238,14 +238,16 @@ test("maxSwitches 预算：本回合用尽不再切；新回合重置；内容�
   assert.equal(agent.selects.length, 1);
   assert.ok(logs.some((l) => l.includes("不再切换") && l.includes("上限 1")));
 
-  // 内容审查兜底豁免预算：同回合 422 直接切官方
+  // 内容筛三段式（0.3.3）：剥图（无 sessions 跳过）→ 同模型换源（c/m1）→ 链尽才官方兜底
   await fail(1, 3, "b", screening422());
-  assert.deepEqual(agent.selects[1], CONTENT_FALLBACK);
+  assert.deepEqual(agent.selects[1], { provider: "c", model: "m1" }, "422 先切同模型的另一个源");
+  await fail(1, 4, "c", screening422());
+  assert.deepEqual(agent.selects[2], CONTENT_FALLBACK, "同模型备源也尽（熔断不赌）→ contentFallback 终点兜底");
 
   // 新回合预算重置，普通失败又能切（b/c 都在熔断里 → 赌一把挑链首 b）
   await fail(2, 1, "c", { code: "SERVER", status: 500, message: "500" });
-  assert.equal(agent.selects.length, 3);
-  assert.deepEqual(agent.selects[2], { provider: "b", model: "m1" });
+  assert.equal(agent.selects.length, 4);
+  assert.deepEqual(agent.selects[3], { provider: "b", model: "m1" });
   assert.ok(logs.some((l) => l.includes("赌一把")));
 });
 
