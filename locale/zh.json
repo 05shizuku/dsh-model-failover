@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "模型故障转移",
+    "description": "模型请求失败后自动切换到备选 provider/model 重试；同模型换源优先，与官方 dsh-llm-retry 协作（同模型重试耗尽后才切换）。"
+  }
+}

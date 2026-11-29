@@ -1,0 +1,14 @@
+﻿- insert:
+    - id: dsh-model-failover
+      name: 'dsh-model-failover'
+      config:
+        enabled: true
+        autoChain: true
+        maxSwitches: 8
+        cooldownMinutes: 10
+        breakerMinutes: 5
+        imageOffload:
+          enabled: true
+          maxImages: 4
+        chain: []
+        excludeProviders: []

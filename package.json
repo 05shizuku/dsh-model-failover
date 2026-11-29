@@ -1,0 +1,18 @@
+{
+  "name": "dsh-model-failover",
+  "version": "0.3.2",
+  "private": true,
+  "type": "module",
+  "description": "模型请求失败后自动切换到备选 provider/model 重试（与 dsh-llm-retry 协作，跨回合熔断），设置页可改配置",
+  "main": "./index.js",
+  "exports": {
+    "./package.json": "./package.json",
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["client.js", "index.js", "locale", "icon.svg", "README.md", "cordis.patch.yml", "test"],
+  "engines": { "node": ">=20" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" }, "client": { "platform": "web", "inject": [] } }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Model failover",
+    "description": "Automatically retry on a fallback provider/model after a model request fails. Prefers the same model on another provider; cooperates with dsh-llm-retry (switches only after its same-model retries are exhausted)."
+  }
+}

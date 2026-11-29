@@ -1,0 +1,933 @@
+/**
+ * dsh-model-failover —— 模型请求失败后自动换 provider/model 重试。
+ *
+ * 与官方 dsh-llm-retry 的分工（重要）：
+ * - dsh-llm-retry 属 base bundle，注册早，它的监听在 waterfall 外层：同模型、
+ *   按 provider 的 retryPolicy（默认 normal，maxRetries=5，可重试码
+ *   EMPTY_RESPONSE/RATE_LIMIT/SERVER/TIMEOUT/TRANSPORT）先退避重试。
+ * - 只有当它放弃（次数用完，或失败码不在可重试名单——比如 AUTH、QUOTA、
+ *   INVALID_CREDENTIAL）调 next() 时，才轮到我们。
+ * - v0.3.1 起（适配 DSH 2.0.23-next / agent-loop 0.2.2-rc.3 的新守卫）：
+ *   新版 agent-loop 在 step 准备时就把模型钉死（decision.selection），并在
+ *   agent/request 瀑布返回后校验「提案必须等于已固定的 selection」，不等就
+ *   拒绝整个回合（"use agent.model.select() before step preparation"）。
+ *   所以「回合内改写请求换模型重试」在这个版本里是架构性禁止的——再那么干
+ *   会把每个会话都撞死在守卫上（就是「换了模型就用不了」的根源）。
+ *   现在的正确动作：失败时记录熔断，然后调用 agent.model.select()（官方
+ *   指定的合法入口，往会话写一条 model/selection，自带 [model changed]
+ *   提示）把会话切到备选；当前回合按原错误结束，用户重发的下一条消息自动
+ *   跑在健康模型上。agent/request 监听只记账、绝不改写。
+ *
+ * 候选顺序：
+ * 1) 配置里的 chain（显式 [{provider,model}]，按顺序，跳过已试过的）；
+ * 2) autoChain：同模型换源——用 ctx.llm.listProviders() + ctx.llm.listModels()
+ *    找「别的 provider 也提供同一个模型」的路线（目录缓存 10 分钟）。
+ *
+ * 熔断：切走之后会话一直用备选（免得每个新回合都先撞一次死掉的主模型）；
+ * 上游自己换了路由（比如你在模型选择里手动换模型）则立刻放弃故障转移、
+ * 从新路由重新出发。（v0.3.2 注：旧版的「冷却分钟数后自动回主模型」在
+ * 新架构里不再成立——会话的持久选择只能由 agent.model.select() 或你手动改，
+ * 插件不再在回合内改写请求，也就没有「回合内冷却」这回事了。）
+ *
+ * 跨回合熔断（0.3.0 起）：切失败的模型记一笔「歇 breakerMinutes 分钟」，
+ * 往后的回合挑候选直接跳过歇着的（不再白撞一遍）。全都歇着时赌一把挑链首，
+ * 给端点留恢复机会。provider 带 providerRetryAfterMs（429 常带）就按它扩延，
+ * 封顶半小时。挑出的备选与刚失败的路由相同（比如官方通道自己被审查）则不切。
+ *
+ * 配置来源（0.2.0 起）：
+ * - 补丁里的 config 是默认值；
+ * - 数据目录（~/.dsh/.dsh-model-failover/config.json）里的覆盖层优先，
+ *   设置页写的就落在这里——改完立刻生效，不用重启宿主；
+ * - 覆盖层里某键写成 null = 这一项回落补丁默认。
+ *
+ * 设置页：client 半边挂在 设置 → 模型故障转移，数据走本插件挂的
+ * /dsh-model-failover/*（同源 fetch）。webServer 没起来时插件照常跑，
+ * 只是设置页读不到。
+ */
+
+import { join, dirname } from "node:path";
+import { homedir } from "node:os";
+import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
+
+export const name = "dsh-model-failover";
+export const inject = ["llm", "webServer", "connection"];
+
+const VERSION = "0.3.2"; /* v0.3.2: 补齐 client.js/locale/icon.svg/test 包资产（此前缺失导致 client-modules 组合失败、宿主启动被拖垮） */
+
+/** 永不切换的失败码：这些失败换模型救不了，或者不该由我们替用户做主。 */
+const DEFAULT_IGNORE_CODES = Object.freeze([
+  "ABORTED" /* 用户主动中止，绝不能替他重试 */,
+  "CONTEXT_WINDOW_EXCEEDED" /* 上下文超限，换同量级模型救不了 */,
+  "INVALID_REQUEST" /* 请求本身坏了，换谁都会再坏一次 */,
+  "IMAGE_OFFLOAD_REQUIRED" /* 需要图片卸载，不是 provider 的错 */
+]);
+
+const MODEL_CACHE_OK_MS = 10 * 60_000;
+const MODEL_CACHE_FAIL_MS = 60_000;
+/** 覆盖层重读间隔：设置页改完最多等这么久生效 */
+const CFG_REFRESH_MS = 2_000;
+/** 最多记着的 agent 状态条数（内存防涨） */
+const AGENT_CAP = 120;
+/** providerRetryAfterMs 扩延熔断的封顶（防一个离谱值把候选钉死几小时） */
+const BREAKER_EXTEND_CAP_MS = 30 * 60_000;
+
+function asArray(v) {
+  return Array.isArray(v) ? v : [];
+}
+function asBool(v, dflt) {
+  return typeof v === "boolean" ? v : dflt;
+}
+function asCount(v, dflt) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : dflt;
+}
+function routeKey(r) {
+  return `${r.provider}/${r.model ?? ""}`;
+}
+/**
+ * 内容审查类失败（422 / content safety screening）：这类失败是"这段内容在
+ * 这个端点上不让过"，换同批免费中转多半还是不让过，链里一个个试纯属浪费
+ * 回合。识别出来后直接走 contentFallback（默认官方 deepseek-account）。
+ * @param {Record<string, unknown>} failure
+ * @returns {boolean}
+ */
+export function isContentScreeningFailure(failure) {
+  const msg = String(failure?.message ?? "");
+  const code = String(failure?.code ?? "");
+  if (code === "PI_AI_ERROR" && /content.?safety|screening/i.test(msg)) return true;
+  return /^\s*422\b/.test(msg) || /\b422\b[\s\S]{0,20}(?:rejected|safety|screening)/i.test(msg);
+}
+function routeLabel(r) {
+  return r?.model ? `${r.provider}/${r.model}` : `${r?.provider ?? "?"}/?`;
+}
+/**
+ * 从会话里挑「最旧的 retained 图片」，剥到剩余不超过 maxImages；返回剥了几张。
+ *
+ * 与官方 dsh-compaction-image-offload 同一套事件协议：给会话 append 一条
+ * `image/offload`（targets: [{ seq, imageIndexes }]），账本一字不动——请求构造时
+ * pi-ai 的 projectOffloadedImages 会把这些图替换成占位文本（[图片已剥离]），
+ * 模型和上游内容筛都看不到它们。这是 2026-11-29 的图量救援：NVIDIA NIM 的
+ * 422 content safety screening 实测对图片数量敏感（5 张 200 / 14 张 422，
+ * 2MB 纯文本 200），剥旧图比换模型更无损——模型保住、图只丢在请求里。
+ *
+ * @param session - 宿主 sessions.get(agentId) 拿到的 live Session
+ * @param maxImages - 保留多少张 retained 图（其余从最旧的开始剥）
+ * @returns 实际剥掉的张数（0 = 没得剥）
+ */
+function offloadOldestImagesToLimit(session, maxImages) {
+  if (!session || typeof session.snapshotEvents !== "function" || typeof session.append !== "function") return 0;
+  const events = session.snapshotEvents();
+  if (!Array.isArray(events)) return 0;
+  /** @type {{ seq: number, imageIndex: number }[]} */
+  const images = [];
+  for (const event of events) {
+    if (!event || (event.type !== "user/message" && event.type !== "tool/result")) continue;
+    let message;
+    try {
+      message =
+        typeof session.deriveEventMessage === "function"
+          ? session.deriveEventMessage(event)
+          : event.data?.message ?? event.data;
+    } catch {
+      message = event.data?.message ?? event.data;
+    }
+    if (!message || !Array.isArray(message.content)) continue;
+    let imageIndex = 0;
+    for (const block of message.content) {
+      if (!block || block.type !== "image") continue;
+      if (block.offloaded !== true) images.push({ seq: event.seq, imageIndex });
+      imageIndex += 1;
+    }
+  }
+  const excess = images.length - maxImages;
+  if (excess <= 0) return 0;
+  const bySeq = new Map();
+  for (const img of images.slice(0, excess)) {
+    if (!bySeq.has(img.seq)) bySeq.set(img.seq, []);
+    bySeq.get(img.seq).push(img.imageIndex);
+  }
+  const targets = [...bySeq].map(([seq, imageIndexes]) => ({ seq, imageIndexes }));
+  session.append("image/offload", { targets });
+  return excess;
+}
+/**
+ * 把 config 收拾成内部形状（不引 schemastery，零依赖）。
+ * @param {Record<string, unknown>} raw
+ */
+/** 一条 { provider, model } 路由，不合法返回 null。 */
+function asRoute(v) {
+  return v && typeof v === "object" && typeof v.provider === "string" && v.provider &&
+    typeof v.model === "string" && v.model
+    ? { provider: v.provider, model: v.model }
+    : null;
+}
+/** 内容审查失败时的兜底路由；显式配置 null 表示不兜底。 */
+const DEFAULT_CONTENT_FALLBACK = Object.freeze({ provider: "deepseek-account", model: "deepseek-flash" });
+
+export function resolveConfig(raw = {}) {
+  const chain = asArray(raw.chain)
+    .map((e) =>
+      e && typeof e === "object" && typeof e.provider === "string" && e.provider &&
+      typeof e.model === "string" && e.model
+        ? { provider: e.provider, model: e.model }
+        : null
+    )
+    .filter(Boolean);
+  return {
+    enabled: asBool(raw.enabled, true),
+    autoChain: asBool(raw.autoChain, true),
+    maxSwitches: asCount(raw.maxSwitches, 8),
+    cooldownMinutes: asCount(raw.cooldownMinutes, 10),
+    breakerMinutes: asCount(raw.breakerMinutes, 5),
+    contentFallback: raw.contentFallback === null ? null : (asRoute(raw.contentFallback) ?? { ...DEFAULT_CONTENT_FALLBACK }),
+    /* 2026-11-29：内容筛救援的图片剥离。NVIDIA NIM 的 422 content safety screening
+     * 对「上下文图片数量/累计视觉内容」敏感（实测 5 张 200、14 张 422，纯文本 2MB 200）。
+     * 开启后 422 时优先把最旧的图片标记 offload（会话账本不动，请求里换成占位文本），
+     * 保住原模型；剥到上限以下还 422 才走 contentFallback 换模型。 */
+    imageOffload: {
+      enabled: asBool(raw.imageOffload?.enabled, true),
+      maxImages: asCount(raw.imageOffload?.maxImages, 4)
+    },
+    chain,
+    excludeProviders: new Set(asArray(raw.excludeProviders).filter((p) => typeof p === "string" && p)),
+    ignoreCodes: new Set(
+      Array.isArray(raw.ignoreCodes)
+        ? raw.ignoreCodes.filter((c) => typeof c === "string")
+        : DEFAULT_IGNORE_CODES
+    )
+  };
+}
+
+/** JSON 安全的配置视图（Set → 数组），给设置页看。 */
+export function configToJson(cfg) {
+  return {
+    enabled: cfg.enabled,
+    autoChain: cfg.autoChain,
+    maxSwitches: cfg.maxSwitches,
+    cooldownMinutes: cfg.cooldownMinutes,
+    breakerMinutes: cfg.breakerMinutes,
+    contentFallback: cfg.contentFallback ? { ...cfg.contentFallback } : null,
+    imageOffload: { ...cfg.imageOffload },
+    chain: cfg.chain.map((c) => ({ ...c })),
+    excludeProviders: [...cfg.excludeProviders],
+    ignoreCodes: [...cfg.ignoreCodes]
+  };
+}
+
+function readJsonSafe(file, dflt) {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return dflt;
+  }
+}
+function atomicWriteJson(file, obj) {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", "utf8");
+  renameSync(tmp, file);
+}
+function resolveDshHome() {
+  const raw = String(process.env.DSH_HOME ?? "").trim();
+  return raw ? raw : join(homedir(), ".dsh");
+}
+
+/** 覆盖层允许出现的键（dataDir 只能写在补丁/环境里，不许从设置页改）。 */
+const OVERRIDE_KEYS = new Set([
+  "enabled", "autoChain", "maxSwitches", "cooldownMinutes", "breakerMinutes", "contentFallback", "imageOffload", "chain", "excludeProviders", "ignoreCodes"
+]);
+
+function toStrList(v) {
+  if (Array.isArray(v)) return v.map((x) => String(x).trim()).filter(Boolean);
+  if (typeof v === "string") return v.split(/[、,，;；\s]+/).map((s) => s.trim()).filter(Boolean);
+  return null;
+}
+function toChain(v) {
+  const out = [];
+  for (const e of asArray(v)) {
+    if (e && typeof e === "object") {
+      if (typeof e.provider === "string" && e.provider && typeof e.model === "string" && e.model)
+        out.push({ provider: e.provider, model: e.model });
+    } else if (typeof e === "string") {
+      const i = e.indexOf("/");
+      if (i > 0 && i < e.length - 1) out.push({ provider: e.slice(0, i), model: e.slice(i + 1) });
+    }
+  }
+  return out;
+}
+
+/**
+ * 把设置页交来的补丁并进覆盖层。ok=false 时一个都不写（可预测）。
+ * 值为 null = 删掉这个键，回落补丁默认。
+ */
+export function applyConfigPatch(overrides, patch) {
+  const out = { ...overrides };
+  const accepted = [];
+  const rejected = [];
+  const bump = (key, why) => rejected.push({ key, why });
+  for (const [key, value] of Object.entries(patch ?? {})) {
+    if (!OVERRIDE_KEYS.has(key)) {
+      bump(key, "不认识这个键");
+      continue;
+    }
+    if (value === null) {
+      if (key === "contentFallback") out[key] = null; /* 显式 null = 关闭内容兜底 */
+      else delete out[key];
+      accepted.push(key);
+      continue;
+    }
+    if (key === "enabled" || key === "autoChain") {
+      if (typeof value !== "boolean") {
+        bump(key, "要 true / false");
+        continue;
+      }
+      out[key] = value;
+    } else if (key === "maxSwitches" || key === "cooldownMinutes" || key === "breakerMinutes") {
+      const n = Number(value);
+      const cap = key === "maxSwitches" ? 50 : key === "breakerMinutes" ? 720 : 1440;
+      if (!Number.isFinite(n) || n < 0 || n > cap || Math.floor(n) !== n) {
+        bump(key, `要 0–${cap} 的整数`);
+        continue;
+      }
+      out[key] = n;
+    } else if (key === "excludeProviders") {
+      const list = toStrList(value);
+      if (!list) {
+        bump(key, "要字符串列表");
+        continue;
+      }
+      out[key] = list;
+    } else if (key === "ignoreCodes") {
+      const list = toStrList(value);
+      if (!list) {
+        bump(key, "要字符串列表");
+        continue;
+      }
+      out[key] = list.map((c) => c.toUpperCase());
+    } else if (key === "contentFallback") {
+      const route = asRoute(value);
+      if (!route) {
+        bump(key, "要 {provider, model} 或 null");
+        continue;
+      }
+      out[key] = route;
+    } else if (key === "imageOffload") {
+      const v = value && typeof value === "object" && !Array.isArray(value) ? value : null;
+      if (!v) {
+        bump(key, "要 {enabled, maxImages}");
+        continue;
+      }
+      const enabled = v.enabled === void 0 ? true : v.enabled;
+      if (typeof enabled !== "boolean") {
+        bump(key, "imageOffload.enabled 要 true / false");
+        continue;
+      }
+      const maxImages = v.maxImages === void 0 ? 4 : Number(v.maxImages);
+      if (!Number.isFinite(maxImages) || maxImages < 0 || maxImages > 50 || Math.floor(maxImages) !== maxImages) {
+        bump(key, "imageOffload.maxImages 要 0–50 的整数");
+        continue;
+      }
+      out[key] = { enabled, maxImages };
+    } else if (key === "chain") {
+      if (!Array.isArray(value)) {
+        bump(key, "要列表");
+        continue;
+      }
+      out[key] = toChain(value);
+    }
+    accepted.push(key);
+  }
+  return { ok: rejected.length === 0, accepted, rejected, overrides: out };
+}
+
+/**
+ * @param {import('@deepseek-ai/cordis').Context} ctx
+ * @param {Record<string, unknown>} rawConfig
+ */
+export function apply(ctx, rawConfig = {}) {
+  const dshHome = resolveDshHome();
+  const dataDir = String(rawConfig.dataDir || "").trim() || join(dshHome, ".dsh-model-failover");
+  const configFile = join(dataDir, "config.json");
+
+  const startedAt = Date.now();
+  let cachedCfg = null;
+  let cachedAt = 0;
+
+  const logLines = [];
+  const pushLog = (level, parts) => {
+    const d = new Date();
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    logLines.push(`[${hh}:${mm}:${ss}] ${level} ${parts.join(" ")}`);
+    if (logLines.length > 80) logLines.splice(0, logLines.length - 80);
+  };
+  const log = (...parts) => {
+    pushLog("info", parts);
+    try { ctx.logger?.info?.("[model-failover]", ...parts); } catch {}
+  };
+  const warn = (...parts) => {
+    pushLog("warn", parts);
+    try { ctx.logger?.warn?.("[model-failover]", ...parts); } catch {}
+  };
+
+  /** agentId -> { turn, baseRoute, currentRoute, override, tried, switches } */
+  const agents = new Map();
+  /** provider -> { at, ok, ids } 模型目录缓存 */
+  const modelCache = new Map();
+  /** 最近切换记录（新的在前，最多 30 条） */
+  const recent = [];
+  let switchesTotal = 0;
+  /** `${provider}\u0000${model}` -> { until, code, at } 跨回合熔断：歇着的候选不进轮 */
+  const breakers = new Map();
+  const pairKey = (provider, model) => `${provider}\u0000${model}`;
+
+  /** 记一笔熔断：歇 breakerMinutes 分钟；provider 带 retryAfter 就按它扩延（封顶半小时）。 */
+  function recordBreaker(provider, model, code, failure, breakerMinutes) {
+    if (!provider || !model) return;
+    const now = Date.now();
+    const wait = Number(failure?.providerRetryAfterMs ?? 0);
+    const extend = Number.isFinite(wait) && wait > 0 ? Math.min(wait, BREAKER_EXTEND_CAP_MS) : 0;
+    breakers.set(pairKey(provider, model), {
+      at: new Date().toISOString(),
+      code: String(code ?? ""),
+      until: Math.max(now + breakerMinutes * 60_000, now + extend)
+    });
+    if (breakers.size > 400) {
+      const oldest = breakers.keys().next().value;
+      if (oldest !== undefined) breakers.delete(oldest);
+    }
+  }
+
+  function loadOverrides() {
+    const raw = readJsonSafe(configFile, {});
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  }
+  function getCfg(force = false) {
+    const now = Date.now();
+    if (!force && cachedCfg && now - cachedAt < CFG_REFRESH_MS) return cachedCfg;
+    cachedAt = now;
+    cachedCfg = resolveConfig({ ...rawConfig, ...loadOverrides() });
+    return cachedCfg;
+  }
+  const cooldownMs = (cfg) => cfg.cooldownMinutes * 60_000;
+
+  function stateFor(id, turn) {
+    let st = agents.get(id);
+    if (!st) {
+      st = { turn, baseRoute: undefined, currentRoute: undefined, override: undefined, tried: new Set(), switches: 0 };
+      agents.set(id, st);
+      if (agents.size > AGENT_CAP) {
+        const oldest = agents.keys().next().value;
+        if (oldest !== undefined) agents.delete(oldest);
+      }
+    }
+    if (st.turn !== turn) {
+      st.turn = turn;
+      st.tried = new Set();
+      st.switches = 0;
+    }
+    return st;
+  }
+
+  function knownProviders() {
+    try {
+      const list = ctx.llm.listProviders();
+      return (Array.isArray(list) ? list : [])
+        .map((p) => p?.id ?? p?.provider ?? p?.name)
+        .filter((id) => typeof id === "string" && id);
+    } catch {
+      return [];
+    }
+  }
+
+  async function providerModels(provider) {
+    const now = Date.now();
+    const hit = modelCache.get(provider);
+    if (hit && now - hit.at < (hit.ok ? MODEL_CACHE_OK_MS : MODEL_CACHE_FAIL_MS)) return hit;
+    let out = { at: now, ok: false, ids: [] };
+    try {
+      const models = await ctx.llm.listModels(provider);
+      out = {
+        at: now,
+        ok: true,
+        ids: (Array.isArray(models) ? models : []).map((m) => m?.id).filter((id) => typeof id === "string")
+      };
+    } catch {
+      /* 目录拿不到就当这个 provider 不参与 autoChain */
+    }
+    modelCache.set(provider, out);
+    return out;
+  }
+
+  /**
+   * 挑下一个候选：链优先，autoChain 兜底。跳过本回合已试败的（tried）、
+   * 整组排除的、当前这条；熔断没到期的也跳过——但全都歇着时挑第一个歇着的
+   * 赌一把（留端点恢复机会），总好过直接放弃。
+   */
+  async function pickCandidate(st, from, cfg) {
+    const now = Date.now();
+    let breakerFallback;
+    const eligible = (cand, why) => {
+      if (st.tried.has(routeKey(cand))) return false;
+      if (cfg.excludeProviders.has(cand.provider)) return false;
+      const bk = breakers.get(pairKey(cand.provider, cand.model));
+      if (bk && now < bk.until) {
+        if (!breakerFallback)
+          breakerFallback = { ...cand, why, breakerUntil: bk.until, breakerCode: bk.code };
+        return false;
+      }
+      return true;
+    };
+    for (const cand of cfg.chain) {
+      if (cand.provider === from.provider && cand.model === from.model) continue;
+      if (!eligible(cand, "chain")) continue;
+      return { ...cand, why: "chain" };
+    }
+    if (cfg.autoChain) {
+      for (const p of knownProviders()) {
+        if (p === from.provider || cfg.excludeProviders.has(p)) continue;
+        const { ok, ids } = await providerModels(p);
+        if (!ok || !from.model || !ids.includes(from.model)) continue;
+        const cand = { provider: p, model: from.model };
+        if (!eligible(cand, "same-model")) continue;
+        return { ...cand, why: "same-model" };
+      }
+    }
+    if (breakerFallback) {
+      log(
+        `${routeLabel(breakerFallback)} 还在熔断里（${breakerFallback.breakerCode}，歇到 ` +
+          `${new Date(breakerFallback.breakerUntil).toLocaleTimeString()}），但没有活着的备选，赌一把照试`
+      );
+      return breakerFallback;
+    }
+    return undefined;
+  }
+
+  /* v0.3.1：这个监听只记账，绝不改写提案。新版 agent-loop 要求 waterfall 的
+   * 结果与 step 准备时固定的 selection 完全一致，改写一格就拒收整个回合。
+   * 这里记下 baseRoute 供 request-error 归因，其余原样放行。 */
+  ctx.on("agent/request", async (payload, next) => {
+    const resolved = await next();
+    try {
+      const st = stateFor(payload.agent?.id ?? "?", payload.turn ?? 0);
+      const route = { provider: resolved.provider, model: resolved.model };
+      if (st.baseRoute && routeKey(resolved) !== routeKey(st.baseRoute)) {
+        /* 用户手动换了模型：放弃已选的备选，从新路由重新出发 */
+        const o2 = st.override;
+        if (o2 && routeKey(o2) !== routeKey(route)) {
+          log(`上游把路由换成 ${routeLabel(route)}，放弃已选备选 ${routeLabel(o2)}`);
+          st.override = undefined;
+          st.tried = new Set();
+          st.switches = 0;
+        }
+      }
+      st.baseRoute = route;
+      st.currentRoute = route;
+      return resolved;
+    } catch (error) {
+      warn(`agent/request 记账失败，按原配置放行：${error?.message ?? error}`);
+      return resolved;
+    }
+  });
+
+  /* v0.3.1：失败后不再返回 { kind: "retry" }（回合内换模型会被新守卫整个拒收）。
+   * 改为：记熔断 → 选备选 → agent.model.select() 把会话的持久选择切过去
+   * （往会话写 model/selection，下一回合的 pre-step 就会读到新模型，并自带
+   * [model changed] 提示）→ 当前回合按原错误结束。用户重发即可跑在健康模型上。 */
+  ctx.on("agent/request-error", async (payload, next) => {
+    const downstream = await next();
+    if (downstream) return downstream;
+    try {
+      const cfg = getCfg();
+      if (!cfg.enabled) return downstream;
+      const { agent, provider, failure } = payload;
+      const code = String(failure?.code ?? "");
+      if (cfg.ignoreCodes.has(code)) return downstream;
+      const st = stateFor(agent?.id ?? "?", payload.turn ?? 0);
+      const from =
+        st.baseRoute && st.baseRoute.provider === provider
+          ? st.baseRoute
+          : { provider, model: st.baseRoute?.model };
+      recordBreaker(from.provider, from.model, code, failure, cfg.breakerMinutes);
+      st.tried.add(routeKey(from));
+      const screening = isContentScreeningFailure(failure) && cfg.contentFallback;
+      /* 内容审查兜底不受本回合切换上限约束（它是终点救援，不是链上漫游）；
+       * 其余切换受 maxSwitches 约束，防止长失败回合把会话在死端点之间来回钉。 */
+      if (!screening && st.switches >= cfg.maxSwitches) {
+        log(
+          `${routeLabel(from)} 失败（${code}），本回合已切换 ${st.switches} 次（上限 ${cfg.maxSwitches}），不再切换`
+        );
+        return downstream;
+      }
+      let cand;
+      if (screening) {
+        /* 内容审查是"这段内容在这个端点不让过"，换同批免费中转大概率一样，
+         * 直接在第一步就跳到官方兜底通道，别让用户为每个免费端点重发一次。 */
+        cand = { ...cfg.contentFallback, why: "content-fallback" };
+        log(
+          `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}），` +
+            `同批免费端点大概率同样拒绝，直接切官方兜底 ${routeLabel(cand)}`
+        );
+      } else {
+        cand = await pickCandidate(st, from, cfg);
+      }
+      if (cand && routeKey(cand) === routeKey(from)) {
+        /* 兜底/链里挑出的备选与刚失败的是同一条路由（例如官方通道自己被审查），
+         * 切回去等于没切，只会白写一条 model/selection。 */
+        log(`${routeLabel(from)} 失败（${code}），挑中的备选就是它自己，不切换`);
+        cand = undefined;
+      }
+      if (!cand) {
+        log(`${routeLabel(from)} 失败（${code}${failure?.status ? `，HTTP ${failure.status}` : ""}），没有可用备选，不切换`);
+        return downstream;
+      }
+      st.tried.add(routeKey(cand));
+      st.currentRoute = { provider: cand.provider, model: cand.model };
+      switchesTotal += 1;
+      const whyLabel = cand.why === "chain" ? "配置链" : cand.why === "content-fallback" ? "内容审查兜底" : "同模型换源";
+      recent.unshift({
+        at: new Date().toISOString(),
+        from: routeLabel(from),
+        to: routeLabel(cand),
+        code,
+        status: failure?.status ?? null,
+        why: whyLabel
+      });
+      if (recent.length > 30) recent.length = 30;
+      const select = agent?.model?.select;
+      if (typeof select === "function") {
+        try {
+          select.call(agent.model, { provider: cand.provider, model: cand.model });
+          st.override = { provider: cand.provider, model: cand.model, since: Date.now() };
+          st.switches += 1;
+          warn(
+            `${routeLabel(from)} 失败（${code}${failure?.status ? `，HTTP ${failure.status}` : ""}），` +
+              `已把会话切到 ${routeLabel(cand)}（${whyLabel}）；` +
+              `本版 DSH 不允许回合内换模型，当前回合按原错误结束，重发即跑在 ${routeLabel(cand)} 上`
+          );
+        } catch (selectError) {
+          warn(
+            `${routeLabel(from)} 失败（${code}），选中的备选 ${routeLabel(cand)} 写入会话失败：` +
+              `${selectError?.message ?? selectError}；请手动在模型选择里切换`
+          );
+        }
+      } else {
+        warn(
+          `${routeLabel(from)} 失败（${code}），备选 ${routeLabel(cand)} 可用，但拿不到 agent.model.select()；` +
+            `请手动在模型选择里切换`
+        );
+      }
+      return downstream;
+    } catch (error) {
+      warn(`决策失败，按默认处理：${error?.message ?? error}`);
+      return downstream;
+    }
+  });
+
+  /* 2026-11-29 补：流内 422 兜底。
+   * 背景：NVIDIA NIM 一类上游的 content safety screening 会把「长会话 / 敏感上下文」
+   * 判成 `422: input rejected by content safety screening`（PI_AI_ERROR）。这类失败
+   * 发生在流式返回里，不冒泡到 agent/request-error（它只接请求级失败）——原版
+   * contentFallback 接不到它，用户只能手动切模型（2026-11-29 nvw/z-ai/glm-5.3-flash
+   * 的现场：turn 3 step 90 与 turn 4 step 1 两次 422，没有触发任何自动切换）。
+   * agent/error（emit）是 step/turn 出错的出口，422 会走到这里；识别出来就走与
+   * request-error 完全相同的 contentFallback 动作（记熔断 + agent.model.select）。
+   * 只写会话持久选择、不碰回合内请求，不违反新版 agent-loop 的 selection 守卫。
+   */
+  function failureOfError(error) {
+    const e = error && typeof error === "object" ? error : {};
+    const f = e.failure && typeof e.failure === "object" ? e.failure : e;
+    return {
+      code: String(f.code ?? ""),
+      message: String(f.message ?? ""),
+      status: f.status,
+      providerRetryAfterMs: f.providerRetryAfterMs
+    };
+  }
+
+  ctx.on("agent/error", (payload) => {
+    try {
+      const cfg = getCfg();
+      if (!cfg.enabled) return;
+      const failure = failureOfError(payload?.error);
+      if (!isContentScreeningFailure(failure)) return;
+      const agent = payload?.agent;
+      const st = stateFor(agent?.id ?? "?", payload?.turn ?? 0);
+      const from = st.currentRoute ?? st.baseRoute;
+      if (!from?.provider) return;
+      /* ① 先试图片剥离（保住原模型）：内容筛多半是图太多，剥旧图比换模型更无损。
+       * 走宿主公开的 sessions 服务 + image/offload 事件协议（与官方
+       * dsh-compaction-image-offload 同一套），账本不动、只在请求里换占位。 */
+      if (cfg.imageOffload?.enabled) {
+        try {
+          const sessions = safeGet("sessions");
+          const session =
+            sessions && typeof sessions.get === "function" ? sessions.get(agent?.id ?? "") : null;
+          if (session) {
+            const removed = offloadOldestImagesToLimit(session, cfg.imageOffload.maxImages);
+            if (removed > 0) {
+              warn(
+                `${routeLabel(from)} 的内容被上游内容审查拒绝（${failure.code}）——` +
+                  `按图片上限 ${cfg.imageOffload.maxImages} 张剥掉最旧的 ${removed} 张（账本不动，请求里换占位）；` +
+                  `重发这条消息即跑在原模型上`
+              );
+              return;
+            }
+          }
+        } catch (imageError) {
+          warn(`图片剥离失败（${imageError?.message ?? imageError}），退回切模型兜底`);
+        }
+      }
+      /* ② 剥不动（没图可剥 / 没开 / 失败）→ 换模型兜底。 */
+      if (!cfg.contentFallback) return;
+      const cand = cfg.contentFallback;
+      /* 已经在这条兜底路由上（request-error 先接过一次）就不重复写 selection。 */
+      if (routeKey(cand) === routeKey(from)) return;
+      recordBreaker(from.provider, from.model, failure.code, failure, cfg.breakerMinutes);
+      const select = agent?.model?.select;
+      if (typeof select !== "function") {
+        warn(
+          `${routeLabel(from)} 的内容被上游内容审查拒绝（${failure.code}），拿不到 agent.model.select()；` +
+            `请手动在模型选择里切换`
+        );
+        return;
+      }
+      try {
+        select.call(agent.model, { provider: cand.provider, model: cand.model });
+        st.override = { provider: cand.provider, model: cand.model, since: Date.now() };
+        st.currentRoute = { provider: cand.provider, model: cand.model };
+        switchesTotal += 1;
+        recent.unshift({
+          at: new Date().toISOString(),
+          from: routeLabel(from),
+          to: routeLabel(cand),
+          code: failure.code,
+          status: failure.status ?? null,
+          why: "内容审查兜底（流内）"
+        });
+        if (recent.length > 30) recent.length = 30;
+        warn(
+          `${routeLabel(from)} 的内容被上游内容审查拒绝（${failure.code}${failure.status ? `，HTTP ${failure.status}` : ""}）——` +
+            `流内错误不经过 agent/request-error，这里补接：已把会话切到 ${routeLabel(cand)}，重发即生效`
+        );
+      } catch (selectError) {
+        warn(
+          `${routeLabel(from)} 内容审查失败，切 ${routeLabel(cand)} 写入会话失败：` +
+            `${selectError?.message ?? selectError}；请手动在模型选择里切换`
+        );
+      }
+    } catch (error) {
+      warn(`流内错误兜底失败，按默认处理：${error?.message ?? error}`);
+    }
+  });
+
+  // ---------------------------------------------------------------- 设置页数据接口
+
+  function safeGet(key) {
+    try {
+      return ctx.get?.(key) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function send(res, code, obj) {
+    if (res.writableEnded) return;
+    res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    res.end(JSON.stringify(obj, null, 2));
+  }
+
+  /** 读请求体：收 Buffer 再一次性解码，汉字不会被 chunk 切断成替换符 */
+  function readBody(req, maxBytes = 1_000_000) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let size = 0;
+      req.on("data", (c) => {
+        const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
+        size += b.length;
+        if (size > maxBytes) {
+          req.destroy();
+          reject(new Error("body too large"));
+          return;
+        }
+        chunks.push(b);
+      });
+      req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      req.on("error", reject);
+    });
+  }
+
+  function guarded(handler) {
+    return async (req, res) => {
+      const conn = safeGet("connection");
+      if (!conn) return send(res, 503, { ok: false, error: "connection 服务还没就绪" });
+      try {
+        const rejection = conn.requestRejection?.(req);
+        if (rejection) return send(res, rejection.status ?? 403, { ok: false, error: rejection.message ?? "forbidden" });
+      } catch {
+        return send(res, 503, { ok: false, error: "信任检查失败" });
+      }
+      try {
+        await handler(req, res);
+      } catch (err) {
+        send(res, err?.statusCode ?? 500, { ok: false, error: String(err?.message ?? err) });
+      }
+    };
+  }
+
+  function agentRows(cfg) {
+    const rows = [];
+    for (const [id, st] of agents) {
+      rows.push({
+        id,
+        turn: st.turn,
+        base: st.baseRoute ? routeLabel(st.baseRoute) : null,
+        current: st.currentRoute ? routeLabel(st.currentRoute) : null,
+        override: st.override
+          ? `已选备选 ${routeLabel(st.override)}（重发即生效）`
+          : null,
+        switches: st.switches
+      });
+      if (rows.length >= 20) break;
+    }
+    return rows;
+  }
+
+  function breakerRows() {
+    const now = Date.now();
+    const rows = [];
+    for (const [key, bk] of breakers) {
+      if (now >= bk.until) {
+        breakers.delete(key);
+        continue;
+      }
+      const i = key.indexOf("\u0000");
+      rows.push({
+        provider: key.slice(0, i),
+        model: key.slice(i + 1),
+        code: bk.code,
+        at: bk.at,
+        restMs: bk.until - now
+      });
+      if (rows.length >= 10) break;
+    }
+    rows.sort((x, y) => y.restMs - x.restMs);
+    return rows;
+  }
+
+  function buildStatus() {
+    const cfg = getCfg(true);
+    return {
+      ok: true,
+      plugin: { name, version: VERSION, uptimeMs: Date.now() - startedAt },
+      config: { effective: configToJson(cfg), overrides: loadOverrides() },
+      counters: { switchesTotal, agentsTracked: agents.size },
+      agents: agentRows(cfg),
+      recent,
+      breakers: breakerRows(),
+      providers: knownProviders(),
+      paths: { dataDir, configFile },
+      logs: logLines.slice(-12)
+    };
+  }
+
+  function registerRoutes() {
+    const webServer = safeGet("webServer");
+    if (!webServer || typeof webServer.register !== "function") {
+      log("宿主没有 webServer.register，设置页的数据接口没挂上（插件本身照常跑）");
+      return;
+    }
+
+    const routes = [
+      [
+        "/status",
+        async (req, res) => {
+          if (req.method !== "GET") return send(res, 405, { ok: false, error: "只接受 GET" });
+          return send(res, 200, buildStatus());
+        },
+      ],
+      [
+        "/models",
+        async (req, res) => {
+          if (req.method !== "GET") return send(res, 405, { ok: false, error: "只接受 GET" });
+          const rows = await Promise.all(
+            knownProviders().map(async (provider) => {
+              const { ok, ids } = await providerModels(provider);
+              return { provider, ok, models: ids };
+            })
+          );
+          return send(res, 200, { ok: true, providers: rows });
+        },
+      ],
+      [
+        "/config",
+        async (req, res) => {
+          if (req.method === "GET") {
+            return send(res, 200, { ok: true, effective: configToJson(getCfg(true)), overrides: loadOverrides() });
+          }
+          if (req.method !== "POST") return send(res, 405, { ok: false, error: "只接受 GET / POST" });
+          let patch = {};
+          try {
+            patch = JSON.parse((await readBody(req)) || "{}");
+          } catch {
+            const err = new Error("正文不是 JSON");
+            err.statusCode = 400;
+            throw err;
+          }
+          const result = applyConfigPatch(loadOverrides(), patch);
+          if (result.ok) {
+            atomicWriteJson(configFile, result.overrides);
+            getCfg(true); // 改完立刻重读，最多 2 秒缓存不算事
+            log(`设置页改了配置：${result.accepted.join("、") || "（清了覆盖层）"}`);
+          }
+          return send(res, result.ok ? 200 : 400, {
+            ok: result.ok,
+            accepted: result.accepted,
+            rejected: result.rejected,
+            effective: configToJson(getCfg(true)),
+            overrides: result.overrides
+          });
+        },
+      ],
+    ];
+
+    ctx.effect(() => {
+      const disposers = [];
+      for (const [path, handler] of routes) {
+        try {
+          const d = webServer.register({ kind: "prefix", path: `/dsh-model-failover${path}`, handler: guarded(handler) });
+          if (typeof d === "function") disposers.push(d);
+          else if (d && typeof d.dispose === "function") disposers.push(() => d.dispose());
+        } catch (err) {
+          log(`路由注册失败 ${path}：${String(err?.message ?? err).slice(0, 160)}`);
+        }
+      }
+      log(
+        disposers.length
+          ? `设置页数据接口已挂上：${routes.map(([p]) => `/dsh-model-failover${p}`).join("、")}（${disposers.length} 条）`
+          : "设置页数据接口一条都没挂上"
+      );
+      return () => {
+        for (const d of disposers) {
+          try {
+            d();
+          } catch {
+            /* ignore */
+          }
+        }
+      };
+    }, "dsh-model-failover: routes");
+  }
+
+  registerRoutes();
+
+  const cfg0 = getCfg(true);
+  log(
+    `挂上了：v${VERSION}；数据目录=${dataDir}；ignore=[${[...cfg0.ignoreCodes].join(",")}] ` +
+      `maxSwitches=${cfg0.maxSwitches} cooldown=${cfg0.cooldownMinutes}min breaker=${cfg0.breakerMinutes}min ` +
+      `autoChain=${cfg0.autoChain} chain=${cfg0.chain.length} 条 ` +
+      `contentFallback=${cfg0.contentFallback ? routeLabel(cfg0.contentFallback) : "off"}；` +
+      `覆盖层=${Object.keys(loadOverrides()).length} 键`
+  );
+}
