@@ -50,7 +50,7 @@ import { homedir } from "node:os";
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 
 export const name = "dsh-model-failover";
-export const inject = ["llm", "webServer", "connection"];
+export const inject = ["llm", "webServer", "connection", "sessions"];
 
 const VERSION = "0.3.2"; /* v0.3.2: 补齐 client.js/locale/icon.svg/test 包资产（此前缺失导致 client-modules 组合失败、宿主启动被拖垮） */
 
@@ -101,24 +101,38 @@ function routeLabel(r) {
   return r?.model ? `${r.provider}/${r.model}` : `${r?.provider ?? "?"}/?`;
 }
 /**
- * 从会话里挑「最旧的 retained 图片」，剥到剩余不超过 maxImages；返回剥了几张。
+ * 从会话里挑「最旧的 retained 图片」，剥到剩余张数 ≤ maxImages 且总字节 ≤ maxBytes；
+ * 返回剥了几张。
  *
  * 与官方 dsh-compaction-image-offload 同一套事件协议：给会话 append 一条
  * `image/offload`（targets: [{ seq, imageIndexes }]），账本一字不动——请求构造时
  * pi-ai 的 projectOffloadedImages 会把这些图替换成占位文本（[图片已剥离]），
  * 模型和上游内容筛都看不到它们。这是 2026-11-29 的图量救援：NVIDIA NIM 的
- * 422 content safety screening 实测对图片数量敏感（5 张 200 / 14 张 422，
- * 2MB 纯文本 200），剥旧图比换模型更无损——模型保住、图只丢在请求里。
+ * 422 content safety screening 实测对图片负载敏感（5 张小图 200 / 14 张 422，
+ * 2MB 纯文本 200）——真机上 YG 的截图单张就有 1-2MB，光按张数剥不够，
+ * 按字节预算一起算（byte 预算兜底）。
  *
  * @param session - 宿主 sessions.get(agentId) 拿到的 live Session
  * @param maxImages - 保留多少张 retained 图（其余从最旧的开始剥）
+ * @param maxBytes - 保留图片的总字节上限（attachment.bytes 估算）
  * @returns 实际剥掉的张数（0 = 没得剥）
  */
-function offloadOldestImagesToLimit(session, maxImages) {
-  if (!session || typeof session.snapshotEvents !== "function" || typeof session.append !== "function") return 0;
-  const events = session.snapshotEvents();
+function offloadOldestImagesToLimit(session, maxImages, maxBytes) {
+  if (!session || typeof session.append !== "function") return 0;
+  /* 遍历 surface.nodes（官方 image-offload 同款）：投影校验要求 target seq 必须是
+   * 「当前 surface 节点」——压缩折叠过的老消息不在 surface 上，用全量 log 会挑出
+   * 非法 seq，append 时被投影校验拒掉（静默失败）。surface.nodes 是 seq 列表。 */
+  const surfaceSeqs = session.surface?.nodes;
+  let events;
+  if (Array.isArray(surfaceSeqs) || (surfaceSeqs && typeof surfaceSeqs[Symbol.iterator] === "function")) {
+    events = [...surfaceSeqs].map((seq) => (typeof session.eventAt === "function" ? session.eventAt(seq) : null)).filter(Boolean);
+  } else if (typeof session.snapshotEvents === "function") {
+    events = session.snapshotEvents();
+  } else {
+    return 0;
+  }
   if (!Array.isArray(events)) return 0;
-  /** @type {{ seq: number, imageIndex: number }[]} */
+  /** @type {{ seq: number, imageIndex: number, bytes: number }[]} */
   const images = [];
   for (const event of events) {
     if (!event || (event.type !== "user/message" && event.type !== "tool/result")) continue;
@@ -135,20 +149,36 @@ function offloadOldestImagesToLimit(session, maxImages) {
     let imageIndex = 0;
     for (const block of message.content) {
       if (!block || block.type !== "image") continue;
-      if (block.offloaded !== true) images.push({ seq: event.seq, imageIndex });
+      if (block.offloaded !== true) {
+        const bytes = Number(block.attachment?.bytes ?? block.bytes ?? 0);
+        images.push({ seq: event.seq, imageIndex, bytes: Number.isFinite(bytes) ? bytes : 0 });
+      }
       imageIndex += 1;
     }
   }
-  const excess = images.length - maxImages;
-  if (excess <= 0) return 0;
+  const total = images.reduce((sum, img) => sum + img.bytes, 0);
+  const excessCount = Math.max(0, images.length - maxImages);
+  const excessBytes = maxBytes > 0 ? Math.max(0, total - maxBytes) : 0;
+  if (excessCount <= 0 && excessBytes <= 0) return 0;
+  // 从最旧的开始逐张剥，每剥一张重算两个维度，直到「剩余张数 ≤ maxImages 且
+  // 剩余字节 ≤ maxBytes」都满足（或剥光——0 张 0 字节恒在预算内）
   const bySeq = new Map();
-  for (const img of images.slice(0, excess)) {
+  let removed = 0;
+  let removedBytes = 0;
+  for (let i = 0; i < images.length; i++) {
+    const remainingCount = images.length - removed;
+    const remainingBytes = total - removedBytes;
+    if (remainingCount <= maxImages && (maxBytes <= 0 || remainingBytes <= maxBytes)) break;
+    const img = images[i];
     if (!bySeq.has(img.seq)) bySeq.set(img.seq, []);
     bySeq.get(img.seq).push(img.imageIndex);
+    removed += 1;
+    removedBytes += img.bytes;
   }
+  if (removed <= 0) return 0;
   const targets = [...bySeq].map(([seq, imageIndexes]) => ({ seq, imageIndexes }));
   session.append("image/offload", { targets });
-  return excess;
+  return removed;
 }
 
 /**
@@ -156,12 +186,12 @@ function offloadOldestImagesToLimit(session, maxImages) {
  * @param ctx 宿主上下文（apply 闭包里的那个，能 get("sessions")）
  * @returns 实际剥掉的张数（0 = 没拿到会话 / 没得剥）
  */
-function tryOffloadImagesForAgent(ctx, agent, maxImages) {
+function tryOffloadImagesForAgent(ctx, agent, imageOffload) {
   const sessions = ctx?.get?.("sessions") ?? null;
   const session =
     sessions && typeof sessions.get === "function" ? sessions.get(agent?.id ?? "") : null;
   if (!session) return 0;
-  return offloadOldestImagesToLimit(session, maxImages);
+  return offloadOldestImagesToLimit(session, imageOffload.maxImages, imageOffload.maxBytes);
 }
 /**
  * 把 config 收拾成内部形状（不引 schemastery，零依赖）。
@@ -194,12 +224,14 @@ export function resolveConfig(raw = {}) {
     breakerMinutes: asCount(raw.breakerMinutes, 5),
     contentFallback: raw.contentFallback === null ? null : (asRoute(raw.contentFallback) ?? { ...DEFAULT_CONTENT_FALLBACK }),
     /* 2026-11-29：内容筛救援的图片剥离。NVIDIA NIM 的 422 content safety screening
-     * 对「上下文图片数量/累计视觉内容」敏感（实测 5 张 200、14 张 422，纯文本 2MB 200）。
+     * 对「上下文图片负载」敏感（实测 5 张小图 200、14 张 422，纯文本 2MB 200）；
+     * 真机上单张截图就有 1-2MB，光按张数剥不够——张数与字节双预算。
      * 开启后 422 时优先把最旧的图片标记 offload（会话账本不动，请求里换成占位文本），
-     * 保住原模型；剥到上限以下还 422 才走 contentFallback 换模型。 */
+     * 保住原模型；剥到预算内还 422 才走 contentFallback 换模型。 */
     imageOffload: {
       enabled: asBool(raw.imageOffload?.enabled, true),
-      maxImages: asCount(raw.imageOffload?.maxImages, 4)
+      maxImages: asCount(raw.imageOffload?.maxImages, 4),
+      maxBytes: asCount(raw.imageOffload?.maxBytes, 512 * 1024)
     },
     chain,
     excludeProviders: new Set(asArray(raw.excludeProviders).filter((p) => typeof p === "string" && p)),
@@ -340,7 +372,12 @@ export function applyConfigPatch(overrides, patch) {
         bump(key, "imageOffload.maxImages 要 0–50 的整数");
         continue;
       }
-      out[key] = { enabled, maxImages };
+      const maxBytes = v.maxBytes === void 0 ? 512 * 1024 : Number(v.maxBytes);
+      if (!Number.isFinite(maxBytes) || maxBytes < 0 || maxBytes > 64 * 1024 * 1024 || Math.floor(maxBytes) !== maxBytes) {
+        bump(key, "imageOffload.maxBytes 要 0–67108864 的整数（字节）");
+        continue;
+      }
+      out[key] = { enabled, maxImages, maxBytes };
     } else if (key === "chain") {
       if (!Array.isArray(value)) {
         bump(key, "要列表");
@@ -361,6 +398,47 @@ export function apply(ctx, rawConfig = {}) {
   const dshHome = resolveDshHome();
   const dataDir = String(rawConfig.dataDir || "").trim() || join(dshHome, ".dsh-model-failover");
   const configFile = join(dataDir, "config.json");
+
+  /* 官方 compaction-image-offload 的同款投影（2026-11-29 收编）：那个插件在本 profile
+   * 是 absent（include:image-offload status=absent）——没人注册投影，我们写进会话的
+   * image/offload 事件就没有消费者，offloaded 标记永远到不了请求构造，剥图空转
+   * （真机实证：01:36/01:52/02:23 三次 422 各写了一条 offload，图却一张没少）。
+   * 搬同款投影进来，failover 自洽：事件一写，后续请求里这些图就变占位文本。 */
+  const imageOffloadProjection = {
+    type: "image/offload",
+    project(event, context) {
+      const data = event.data;
+      if (typeof data !== "object" || data === null || Array.isArray(data)) throw new Error("image/offload: data must be an object");
+      const targets = data.targets;
+      if (!Array.isArray(targets) || targets.length === 0) throw new Error("image/offload: data must contain a nonempty targets array");
+      const messages = new Map();
+      for (const target of targets) {
+        const seq = target?.seq;
+        const indexes = target?.imageIndexes;
+        if (!Number.isSafeInteger(seq) || seq < 0 || !Array.isArray(indexes) || indexes.length === 0) throw new Error("image/offload: each target must contain a seq and nonempty imageIndexes");
+        if (messages.has(seq)) throw new Error(`image/offload: duplicate target seq ${seq}`);
+        const source = context.events[seq - context.baseSeq];
+        if (source?.type !== "user/message" && source?.type !== "tool/result") throw new Error(`image/offload: target seq ${seq} must be user/message or tool/result`);
+        const message = context.messages.get(seq) ?? (source.type === "user/message" ? source.data : source.data.message);
+        messages.set(seq, offloadMessageImages(message, indexes));
+      }
+      return messages;
+    }
+  };
+  ctx.effect(() => {
+    try {
+      const sessions = ctx.get?.("sessions") ?? null;
+      if (!sessions || typeof sessions.registerMessageProjection !== "function") {
+        ctx.logger?.warn?.("[model-failover] 宿主没有 sessions.registerMessageProjection，剥图投影没挂上（剥图救援不生效）");
+        return undefined;
+      }
+      return sessions.registerMessageProjection(imageOffloadProjection);
+    } catch (err) {
+      /* 重复注册（官方 image-offload 已挂同款）等情况：吞掉——两个等价投影谁被用都对 */
+      try { ctx.logger?.warn?.("[model-failover] 剥图投影注册失败（无害）：", err?.message ?? err); } catch { /* ignore */ }
+      return undefined;
+    }
+  }, "dsh-model-failover: image/offload projection");
 
   const startedAt = Date.now();
   let cachedCfg = null;
@@ -572,10 +650,12 @@ export function apply(ctx, rawConfig = {}) {
       st.tried.add(routeKey(from));
       const screening = isContentScreeningFailure(failure) && cfg.contentFallback;
       /* 内容审查兜底不受本回合切换上限约束（它是终点救援，不是链上漫游）；
-       * 其余切换受 maxSwitches 约束，防止长失败回合把会话在死端点之间来回钉。 */
-      if (!screening && st.switches >= cfg.maxSwitches) {
+       * 其余切换受 maxSwitches 约束，防止长失败回合把会话在死端点之间来回钉。
+       * 内容筛救援也有硬顶（maxSwitches+6）：loop 的 retry 无计数（子代理 A 实证），
+       * 全部候选 + 兜底都被筛的极端回合在这里收敛，别无限重试。 */
+      if (st.switches >= (screening ? cfg.maxSwitches + 6 : cfg.maxSwitches)) {
         log(
-          `${routeLabel(from)} 失败（${code}），本回合已切换 ${st.switches} 次（上限 ${cfg.maxSwitches}），不再切换`
+          `${routeLabel(from)} 失败（${code}），本回合已切换 ${st.switches} 次（上限 ${screening ? cfg.maxSwitches + 6 : cfg.maxSwitches}），不再切换`
         );
         return downstream;
       }
@@ -592,7 +672,7 @@ export function apply(ctx, rawConfig = {}) {
         if (cfg.imageOffload?.enabled && !st.offloadRetried) {
           let removed = 0;
           try {
-            removed = tryOffloadImagesForAgent(ctx, agent, cfg.imageOffload.maxImages);
+            removed = tryOffloadImagesForAgent(ctx, agent, cfg.imageOffload);
           } catch (imageError) {
             warn(`图片剥离失败（${imageError?.message ?? imageError}），跳过自动重试`);
           }
@@ -655,10 +735,24 @@ export function apply(ctx, rawConfig = {}) {
           select.call(agent.model, { provider: cand.provider, model: cand.model });
           st.override = { provider: cand.provider, model: cand.model, since: Date.now() };
           st.switches += 1;
+          /* 内容筛救援的三段式②③（2026-11-29 升级）：select 之后返回 {kind:"retry"}——
+           * loop 重入 prepareRequest → agent/request waterfall 时 installModelSelection
+           * （dsh-agent:181-192）会把最新持久选择重放进请求，本回合就直接跑在新路由上，
+           * 用户完全无感。守卫检查的是「提案 == selection」，select 先行、重放一致，合法。
+           * （v0.3.1 的「回合内换模型被拒收」教训针对的是改写而不 select 的做法。）
+           * 非内容筛的失败维持旧行为（本回合结束、重发生效）——llm-retry 对那些码
+           * 自有退避节奏，不抢。 */
+          if (screening) {
+            warn(
+              `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}），` +
+                `已切到 ${routeLabel(cand)}（${whyLabel}），自动重试本回合`
+            );
+            return { kind: "retry" };
+          }
           warn(
             `${routeLabel(from)} 失败（${code}${failure?.status ? `，HTTP ${failure.status}` : ""}），` +
               `已把会话切到 ${routeLabel(cand)}（${whyLabel}）；` +
-              `本版 DSH 不允许回合内换模型，当前回合按原错误结束，重发即跑在 ${routeLabel(cand)} 上`
+              `当前回合按原错误结束，重发即跑在 ${routeLabel(cand)} 上`
           );
         } catch (selectError) {
           warn(
@@ -715,7 +809,7 @@ export function apply(ctx, rawConfig = {}) {
        * dsh-compaction-image-offload 同一套），账本不动、只在请求里换占位。 */
       if (cfg.imageOffload?.enabled) {
         try {
-          const removed = tryOffloadImagesForAgent(ctx, agent, cfg.imageOffload.maxImages);
+          const removed = tryOffloadImagesForAgent(ctx, agent, cfg.imageOffload);
           if (removed > 0) {
             warn(
               `${routeLabel(from)} 的内容被上游内容审查拒绝（${failure.code}）——` +

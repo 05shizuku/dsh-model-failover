@@ -10,5 +10,6 @@
         imageOffload:
           enabled: true
           maxImages: 4
+          maxBytes: 524288
         chain: []
         excludeProviders: []

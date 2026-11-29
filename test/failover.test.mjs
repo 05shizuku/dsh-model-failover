@@ -559,9 +559,9 @@ test("流内 422：拿不到 agent.model.select 时只告警不崩", async () =>
 });
 
 /** 假会话：快照事件 + append 记 image/offload 并回写 offloaded 标记（模拟官方投影）。 */
-function fakeSession(imagesPerMessage = 6) {
+function fakeSession(imagesPerMessage = 6, bytesEach = 200000) {
   const content = [];
-  for (let i = 0; i < imagesPerMessage; i++) content.push({ type: "image", attachment: { id: `img-${i}` } });
+  for (let i = 0; i < imagesPerMessage; i++) content.push({ type: "image", attachment: { id: `img-${i}`, bytes: bytesEach } });
   const events = [{ type: "user/message", seq: 0, data: { content } }];
   const appends = [];
   return {
@@ -589,16 +589,17 @@ test("流内 422 + 图片超限：先剥最旧的图保住模型，不切模型"
     services: { sessions: { get: (id) => (id === "s1" ? session : null) } }
   });
   const agent = fakeAgent();
-  apply(ctx, { dataDir: tempDir(), imageOffload: { maxImages: 4 } });
+  apply(ctx, { dataDir: tempDir(), imageOffload: { maxImages: 4, maxBytes: 512 * 1024 } });
   const req = hooks.get("agent/request")[0];
   const onError = hooks.get("agent/error")[0];
   await req({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
   onError({ agent, turn: 1, step: 1, error: screening422() });
   assert.equal(session.appends.length, 1, "写了一条 image/offload");
   assert.equal(session.appends[0].type, "image/offload");
-  assert.deepEqual(session.appends[0].data.targets, [{ seq: 0, imageIndexes: [0, 1] }], "从最旧剥 2 张（6→4）");
+  // 6 张 × 200KB = 1.2MB：剥到剩 2 张（0.4MB ≤ 512KB 且 2 ≤ 4）→ 剥最旧的 4 张
+  assert.deepEqual(session.appends[0].data.targets, [{ seq: 0, imageIndexes: [0, 1, 2, 3] }], "张数与字节双预算：剥最旧的 4 张");
   assert.equal(agent.selects.length, 0, "模型保住了，不切");
-  assert.ok(logs.some((l) => l.includes("剥掉最旧的 2 张")), "日志说明剥图");
+  assert.ok(logs.some((l) => l.includes("剥掉最旧的 4 张")), "日志说明剥图");
 });
 
 test("剥到上限仍 422 → 退回切模型兜底", async () => {
@@ -609,13 +610,13 @@ test("剥到上限仍 422 → 退回切模型兜底", async () => {
     services: { sessions: { get: () => session } }
   });
   const agent = fakeAgent();
-  apply(ctx, { dataDir: tempDir(), imageOffload: { maxImages: 4 } });
+  apply(ctx, { dataDir: tempDir(), imageOffload: { maxImages: 4, maxBytes: 512 * 1024 } });
   const req = hooks.get("agent/request")[0];
   const onError = hooks.get("agent/error")[0];
   await req({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
-  onError({ agent, turn: 1, step: 1, error: screening422() }); // 6→4，保住模型
+  onError({ agent, turn: 1, step: 1, error: screening422() }); // 6→2（双预算），保住模型
   await req({ agent, turn: 2, step: 1 }, async () => ({ ...base }));
-  onError({ agent, turn: 2, step: 1, error: screening422() }); // 4 张 ≤ 4，没得剥 → 切模型
-  assert.equal(session.appends.length, 1, "只剥了一次（第二次没图可剥）");
+  onError({ agent, turn: 2, step: 1, error: screening422() }); // 2 张 0.4MB 已在预算内，没得剥 → 切模型
+  assert.equal(session.appends.length, 1, "只剥了一次（第二次已在上限内）");
   assert.deepEqual(agent.selects, [CONTENT_FALLBACK], "第二次退到换模型");
 });
