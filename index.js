@@ -50,7 +50,7 @@ import { homedir } from "node:os";
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 
 export const name = "dsh-model-failover";
-export const inject = ["llm", "webServer", "connection", "sessions"];
+export const inject = ["llm", "webServer", "connection", "sessions", "sessionController"];
 
 const VERSION = "0.3.2"; /* v0.3.2: 补齐 client.js/locale/icon.svg/test 包资产（此前缺失导致 client-modules 组合失败、宿主启动被拖垮） */
 
@@ -233,6 +233,14 @@ export function resolveConfig(raw = {}) {
       maxImages: asCount(raw.imageOffload?.maxImages, 4),
       maxBytes: asCount(raw.imageOffload?.maxBytes, 512 * 1024)
     },
+    /* 2026-12-05 并入：输出截断自动续写。turn/end reason 为 max-tokens（回答被输出
+     * token 上限截断）时自动往该会话递一条「继续」，替用户省掉手动发送；带连写
+     * 上限防循环，正常完成清零。 */
+    autoContinue: {
+      enabled: asBool(raw.autoContinue?.enabled, true),
+      maxContinues: asCount(raw.autoContinue?.maxContinues, 3),
+      promptText: (() => { const s = String(raw.autoContinue?.promptText ?? '').trim(); return s || '继续'; })()
+    },
     chain,
     excludeProviders: new Set(asArray(raw.excludeProviders).filter((p) => typeof p === "string" && p)),
     ignoreCodes: new Set(
@@ -253,6 +261,7 @@ export function configToJson(cfg) {
     breakerMinutes: cfg.breakerMinutes,
     contentFallback: cfg.contentFallback ? { ...cfg.contentFallback } : null,
     imageOffload: { ...cfg.imageOffload },
+    autoContinue: { ...cfg.autoContinue },
     chain: cfg.chain.map((c) => ({ ...c })),
     excludeProviders: [...cfg.excludeProviders],
     ignoreCodes: [...cfg.ignoreCodes]
@@ -279,7 +288,7 @@ function resolveDshHome() {
 
 /** 覆盖层允许出现的键（dataDir 只能写在补丁/环境里，不许从设置页改）。 */
 const OVERRIDE_KEYS = new Set([
-  "enabled", "autoChain", "maxSwitches", "cooldownMinutes", "breakerMinutes", "contentFallback", "imageOffload", "chain", "excludeProviders", "ignoreCodes"
+  "enabled", "autoChain", "maxSwitches", "cooldownMinutes", "breakerMinutes", "contentFallback", "imageOffload", "autoContinue", "chain", "excludeProviders", "ignoreCodes"
 ]);
 
 function toStrList(v) {
@@ -378,6 +387,24 @@ export function applyConfigPatch(overrides, patch) {
         continue;
       }
       out[key] = { enabled, maxImages, maxBytes };
+    } else if (key === "autoContinue") {
+      const v = value && typeof value === "object" && !Array.isArray(value) ? value : null;
+      if (!v) {
+        bump(key, "要 {enabled, maxContinues, promptText}");
+        continue;
+      }
+      const enabled = v.enabled === void 0 ? true : v.enabled;
+      if (typeof enabled !== "boolean") {
+        bump(key, "autoContinue.enabled 要 true / false");
+        continue;
+      }
+      const maxContinues = v.maxContinues === void 0 ? 3 : Number(v.maxContinues);
+      if (!Number.isFinite(maxContinues) || maxContinues < 0 || maxContinues > 20 || Math.floor(maxContinues) !== maxContinues) {
+        bump(key, "autoContinue.maxContinues 要 0–20 的整数");
+        continue;
+      }
+      const promptText = String(v.promptText === void 0 ? '继续' : v.promptText ?? '').trim() || '继续';
+      out[key] = { enabled, maxContinues, promptText };
     } else if (key === "chain") {
       if (!Array.isArray(value)) {
         bump(key, "要列表");
@@ -865,6 +892,70 @@ export function apply(ctx, rawConfig = {}) {
     }
   });
 
+  // ---------------------------------------------------------------- 输出截断自动续写（2026-12-05 并入）
+  /* 模型输出撞到 maxTokens 上限时，turn/end 的 reason.kind === "max-tokens"，
+   * GUI 提示「发送“继续”可让模型接着输出」——每次都要人手动打两个字。这里替用户打：
+   * 自动往该会话递一条续写消息（sessionController.prompt，与输入框同一条路），
+   * 模型接着上次的输出继续，上下文无损。防循环：同一会话连续续写有上限
+   * （autoContinue.maxContinues，默认 3），正常完成即清零，递送失败不占额度。 */
+  const continuesBySession = new Map(); // sessionId -> { count }
+  let promptSeq = 0;
+
+  ctx.on("session/event", (session, event) => {
+    try {
+      if (event.type !== "turn/end") return;
+      const cfg = getCfg();
+      if (!cfg.enabled || !cfg.autoContinue?.enabled) return;
+      const reason = event.data?.reason ?? {};
+      const sessionId = session?.id;
+      if (!sessionId) return;
+      if (reason.kind === "completed") {
+        continuesBySession.delete(sessionId); // 正常完成 → 连续续写计数清零
+        return;
+      }
+      if (reason.kind !== "max-tokens") return; // error / aborted 一律不管
+      const turn = event.data?.turn;
+
+      const rec = continuesBySession.get(sessionId) ?? { count: 0 };
+      if (rec.count >= cfg.autoContinue.maxContinues) {
+        warn(
+          `会话 ${routeLabel({ provider: sessionId.slice(0, 12), model: "" }) || sessionId} 第 ${turn} 轮输出再次截断，` +
+            `已连续自动续写 ${rec.count} 次（上限 ${cfg.autoContinue.maxContinues}），停止续写`
+        );
+        return;
+      }
+      const controller = ctx.get?.("sessionController") ?? null;
+      if (!controller || typeof controller.prompt !== "function") {
+        warn("sessionController 不可用，无法自动续写");
+        return;
+      }
+      rec.count += 1;
+      continuesBySession.set(sessionId, rec);
+      promptSeq += 1;
+      const text = `[自动续写 ${rec.count}/${cfg.autoContinue.maxContinues}] ${cfg.autoContinue.promptText}`;
+      const requestId = `auto-continue-${sessionId}-${turn}-${rec.count}-${promptSeq}`;
+      log(`会话 ${String(sessionId).slice(0, 14)}… 第 ${turn} 轮输出被 maxTokens 截断，自动续写（${rec.count}/${cfg.autoContinue.maxContinues}）`);
+      const p = controller.prompt(
+        {
+          requestId,
+          sessionId,
+          mode: "queue",
+          content: [{ type: "text", text }],
+          clientTimeZone: "Asia/Shanghai"
+        },
+        AbortSignal.timeout(15000)
+      );
+      if (p && typeof p.catch === "function") {
+        p.catch((err) => {
+          warn(`自动续写递送失败（会话 ${String(sessionId).slice(0, 14)}…）：${err?.message ?? err}`);
+          rec.count -= 1; // 没递进去不占额度
+        });
+      }
+    } catch (err) {
+      warn(`处理会话事件失败，按默认放行：${err?.message ?? err}`);
+    }
+  });
+
   // ---------------------------------------------------------------- 设置页数据接口
 
   function safeGet(key) {
@@ -969,6 +1060,12 @@ export function apply(ctx, rawConfig = {}) {
       agents: agentRows(cfg),
       recent,
       breakers: breakerRows(),
+      autoContinue: {
+        enabled: cfg.autoContinue?.enabled === true,
+        maxContinues: cfg.autoContinue?.maxContinues ?? 3,
+        promptText: cfg.autoContinue?.promptText ?? "继续",
+        actives: [...continuesBySession.entries()].map(([sessionId, rec]) => ({ sessionId, count: rec.count }))
+      },
       providers: knownProviders(),
       paths: { dataDir, configFile },
       logs: logLines.slice(-12)

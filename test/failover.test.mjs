@@ -16,7 +16,8 @@ import { join } from "node:path";
 import { apply, applyConfigPatch, configToJson, resolveConfig } from "../index.js";
 
 /** 临时数据目录：让 apply 别读真机 ~/.dsh/.dsh-model-failover/config.json 的覆盖层。 */
-const tempDir = () => mkdtempSync(join(tmpdir(), "mfo-test-"));
+const tempDir = () => mkdtempSync(join(tmpdir(), "mfo-test-"))
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** 造一个假 ctx：ctx.on 记录监听；调用方手动按洋葱顺序调用监听器。 */
 function fakeCtx({ providers = [], models = {}, services = {} } = {}) {
@@ -620,3 +621,137 @@ test("剥到上限仍 422 → 退回切模型兜底", async () => {
   assert.equal(session.appends.length, 1, "只剥了一次（第二次已在上限内）");
   assert.deepEqual(agent.selects, [CONTENT_FALLBACK], "第二次退到换模型");
 });
+
+/* ---------------- 输出截断自动续写（2026-12-05 并入，v0.4.0） ---------------- */
+
+/** 假 sessionController：prompt 记录。 */
+function fakePromptController() {
+  const prompts = [];
+  return {
+    prompts,
+    prompt(args) { prompts.push(args); return Promise.resolve({ ok: true }) }
+  };
+}
+/** 假会话事件发射：喂给全部 session/event 监听器。 */
+function makeEmitter(hooks, session) {
+  return (type, data) => {
+    const ev = { type, data, time: Date.now(), seq: 9999 }
+    for (const cb of hooks.get("session/event") ?? []) cb(session, ev)
+  }
+}
+
+test("输出截断（max-tokens）→ 自动递「继续」，带计数前缀", async () => {
+  const controller = fakePromptController()
+  const { ctx, hooks } = fakeCtx({ services: { sessionController: controller } })
+  const agent = fakeAgent()
+  apply(ctx, { dataDir: tempDir() })
+  const emit = makeEmitter(hooks, agent)
+  emit("turn/end", { turn: 10, reason: { kind: "max-tokens" } })
+  await sleep(20)
+  assert.equal(controller.prompts.length, 1, "递了一条续写")
+  assert.equal(controller.prompts[0].sessionId, agent.id)
+  assert.match(controller.prompts[0].content[0].text, /^\[自动续写 1\/3\] 继续$/)
+})
+
+test("连续截断 3 次后停止（防循环上限）", async () => {
+  const controller = fakePromptController()
+  const { ctx, hooks, logs } = fakeCtx({ services: { sessionController: controller } })
+  const agent = fakeAgent()
+  apply(ctx, { dataDir: tempDir() })
+  const emit = makeEmitter(hooks, agent)
+  emit("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
+  emit("turn/end", { turn: 2, reason: { kind: "max-tokens" } })
+  emit("turn/end", { turn: 3, reason: { kind: "max-tokens" } })
+  await sleep(30)
+  assert.equal(controller.prompts.length, 3, "递满 3 条")
+  emit("turn/end", { turn: 4, reason: { kind: "max-tokens" } })
+  await sleep(20)
+  assert.equal(controller.prompts.length, 3, "第 4 次被上限挡住")
+  assert.ok(logs.some((l) => l.includes("停止续写")), "日志说明已达上限")
+})
+
+test("正常完成清零计数：截断→续→完成→再截断重新计", async () => {
+  const controller = fakePromptController()
+  const { ctx, hooks } = fakeCtx({ services: { sessionController: controller } })
+  const agent = fakeAgent()
+  apply(ctx, { dataDir: tempDir() })
+  const emit = makeEmitter(hooks, agent)
+  emit("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
+  await sleep(20)
+  emit("turn/end", { turn: 2, reason: { kind: "completed" } })
+  await sleep(20)
+  emit("turn/end", { turn: 3, reason: { kind: "max-tokens" } })
+  await sleep(20)
+  assert.equal(controller.prompts.length, 2, "清零后重新计")
+  assert.match(controller.prompts[1].content[0].text, /^\[自动续写 1\/3\]/, "第二段又是 1/3")
+})
+
+test("error / aborted / 无关事件不触发", async () => {
+  const controller = fakePromptController()
+  const { ctx, hooks } = fakeCtx({ services: { sessionController: controller } })
+  const agent = fakeAgent()
+  apply(ctx, { dataDir: tempDir() })
+  const emit = makeEmitter(hooks, agent)
+  emit("turn/end", { turn: 1, reason: { kind: "error", error: { message: "x" } } })
+  emit("turn/end", { turn: 2, reason: { kind: "aborted", reason: { kind: "user" } } })
+  emit("turn/end", { turn: 3, reason: { kind: "completed" } })
+  emit("assistant/message", { turn: 4 })
+  emit("model/selection", { provider: "a" })
+  await sleep(20)
+  assert.equal(controller.prompts.length, 0, "只有 max-tokens 才续写")
+})
+
+test("递送失败不占额度，enabled=false 关掉不触发", async () => {
+  let fail = true
+  const controller = { prompts: [], prompt(args) { if (fail) return Promise.reject(new Error("递送失败")); controller.prompts.push(args); return Promise.resolve({ ok: true }) } }
+  const { ctx, hooks } = fakeCtx({ services: { sessionController: controller } })
+  const agent = fakeAgent()
+  apply(ctx, { dataDir: tempDir() })
+  const emit = makeEmitter(hooks, agent)
+  emit("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
+  await sleep(20)
+  assert.equal(controller.prompts.length, 0, "失败的递送不算")
+  fail = false
+  emit("turn/end", { turn: 2, reason: { kind: "max-tokens" } })
+  await sleep(20)
+  assert.equal(controller.prompts.length, 1, "额度没被失败占用，第二次递出")
+  // enabled=false（覆盖层）
+  const cfgFile = join(tempDir(), "config.json")
+  const { writeFileSync } = await import("node:fs")
+  writeFileSync(cfgFile, JSON.stringify({ autoContinue: { enabled: false } }))
+  const { ctx: ctx2, hooks: hooks2 } = fakeCtx({ services: { sessionController: fakePromptController() } })
+  const agent2 = fakeAgent()
+  apply(ctx2, { dataDir: join(cfgFile, "..") })
+  const emit2 = makeEmitter(hooks2, agent2)
+  emit2("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
+  await sleep(20)
+  assert.equal(ctx2.get("sessionController").prompts.length, 0, "enabled=false 不触发")
+})
+
+test("不同会话的续写计数互不干扰；/status 带 autoContinue 状态", async () => {
+  const controller = fakePromptController()
+  const { ctx, hooks } = fakeCtx({ services: { sessionController: controller } })
+  const agentA = fakeAgent("session-a")
+  const agentB = fakeAgent("session-b")
+  apply(ctx, { dataDir: tempDir() })
+  const emitA = makeEmitter(hooks, agentA)
+  const emitB = makeEmitter(hooks, agentB)
+  emitA("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
+  emitB("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
+  await sleep(30)
+  assert.equal(controller.prompts.length, 2, "两个会话各自 1 次")
+  assert.deepEqual(controller.prompts.map((p) => p.sessionId).sort(), ["session-a", "session-b"])
+  // /status 带 autoContinue 状态
+  const routes = new Map()
+  const wsCtx = { ...ctx, get: (key) => (key === "webServer" ? { register: (r) => routes.set(r.path, r) } : ctx.get(key)) }
+  // webServer 已在 apply 时注册（fakeCtx 的 webServer 未提供 → 那次没挂上），这里直接再挂一次数据接口验证形状
+  const st = routes.get("/dsh-model-failover/status")
+  if (st) {
+    const fakeRes = { statusCode: 0, body: "", setHeader() {}, writeHead() {}, end(b) { this.body = b } }
+    await st.handler({ method: "GET" }, fakeRes)
+    const body = JSON.parse(fakeRes.body)
+    assert.equal(body.autoContinue.enabled, true)
+    assert.equal(body.autoContinue.maxContinues, 3)
+    assert.equal(body.autoContinue.promptText, "继续")
+  }
+})

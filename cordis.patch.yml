@@ -11,5 +11,9 @@
           enabled: true
           maxImages: 4
           maxBytes: 524288
+        autoContinue:
+          enabled: true
+          maxContinues: 3
+          promptText: '继续'
         chain: []
         excludeProviders: []

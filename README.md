@@ -27,7 +27,8 @@
 | `maxSwitches` | `8` | 每回合最多切换几次（换回合就重置） |
 | `cooldownMinutes` | `10` | 切走之后保持备选多少分钟，免得每个新回合都先撞一次死掉的主模型；到点自动回主模型 |
 | `breakerMinutes` | `5` | 切失败的模型歇多少分钟再考虑（跨回合熔断，见下）；`0` = 不歇 |
-| `imageOffload` | `{enabled:true, maxImages:4}` | 内容筛救援：422 时先剥旧图保模型（见下），`maxImages` 是保留的图片张数上限 |
+| `imageOffload` | `{enabled:true, maxImages:4, maxBytes:524288}` | 内容筛救援：422 时先剥旧图保模型（见下），张数与字节双预算 |
+| `autoContinue` | `{enabled:true, maxContinues:3, promptText:"继续"}` | 输出截断自动续写：turn/end 为 max-tokens 时自动往会话递「继续」，替用户省掉手动发送；`maxContinues` 是同会话连续续写上限（防循环），正常完成清零 |
 | `excludeProviders` | `[]` | 不参与切换的 provider（比如不想动 deepseek-account） |
 | `ignoreCodes` | 见下 | 永不切换的失败码，默认 `ABORTED`（你主动停）、`CONTEXT_WINDOW_EXCEEDED`（上下文超限，换模型救不了）、`INVALID_REQUEST`（请求本身坏了）、`IMAGE_OFFLOAD_REQUIRED` |
 
