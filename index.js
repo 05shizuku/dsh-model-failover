@@ -973,6 +973,10 @@ export function apply(ctx, rawConfig = {}) {
         return;
       }
       if (reason.kind !== "max-tokens") return;
+      /* 子代理（subagent）会话排除（2026-12-05）：父代理在子代理 turn 结束时已经
+       * 拿到截断的部分结果继续往下走了——此时递「继续」给子会话，续写内容无人
+       * 接收（错位）。子代理的截断由派发侧控制（任务说明里要求精炼输出）。 */
+      if (session?.header?.origin === "subagent") return;
       const turn = event.data?.turn;
 
       const rec = continuesBySession.get(sessionId) ?? { turn: undefined, count: 0 };

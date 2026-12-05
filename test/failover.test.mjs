@@ -860,3 +860,22 @@ test("prompt 同步抛错不占额度（与异步 reject 同款退款）", async
   assert.equal(controller.prompts.length, 1, "同步炸没占额度，第二次递出")
   assert.ok(true)
 })
+
+test("子代理（subagent origin）会话的截断不自动续写（父代理已拿部分结果，续写错位）", async () => {
+  const controller = fakePromptController()
+  const { ctx, hooks } = fakeCtx({ services: { sessionController: controller } })
+  const agent = fakeAgent()
+  apply(ctx, { dataDir: tempDir() })
+  const sub = { id: "session-sub", header: { origin: "subagent" } }
+  const emitSub = (type, data) => {
+    const ev = { type, data, time: Date.now(), seq: 9998 }
+    for (const cb of hooks.get("session/event") ?? []) cb(sub, ev)
+  }
+  const emit = makeEmitter(hooks, agent)
+  emitSub("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
+  await sleep(20)
+  assert.equal(controller.prompts.length, 0, "子代理会话不递「继续」")
+  emit("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
+  await sleep(20)
+  assert.equal(controller.prompts.length, 1, "主会话照常续写")
+})
