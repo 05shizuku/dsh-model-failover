@@ -127,13 +127,17 @@ window.__ModuleLoader__.load({
 
     /** 勾选集合 → 覆盖层 chain（目录顺序在前，目录里没有的已配项保序垫底）。 */
     function chainFromSelection(sel, dirRows, configured) {
+      /* 按勾选顺序（Set 保留插入序）生成链——兑现「先勾的先试」的文案：
+       * 目录序/配置序只做兜底补充（勾了但目录里已经看不到的条目）。 */
       const chain = []
+      const byKey = new Map()
       for (const row of dirRows ?? [])
-        for (const m of row.models ?? [])
-          if (sel.has(ck(row.provider, m))) chain.push(`${row.provider}/${m}`)
-      for (const e of configured ?? []) {
-        const s = `${e.provider}/${e.model}`
-        if (sel.has(ck(e.provider, e.model)) && !chain.includes(s)) chain.push(s)
+        for (const m of row.models ?? []) byKey.set(ck(row.provider, m), { provider: row.provider, model: m })
+      for (const e of configured ?? []) byKey.set(ck(e.provider, e.model), e)
+      for (const key of sel) {
+        const e = byKey.get(key)
+        if (e) chain.push(`${e.provider}/${e.model}`)
+        else chain.push(key)
       }
       return chain
     }
@@ -349,9 +353,7 @@ window.__ModuleLoader__.load({
             { style: C.row },
             h('span', { style: C.sub }, '一个回合最多切'),
             h('input', { style: { ...C.input, minWidth: 56 }, type: 'number', min: 0, max: 50, value: cur.maxSwitches, onChange: (ev) => setField('maxSwitches', ev.target.value) }),
-            h('span', { style: C.sub }, '次；切走后过'),
-            h('input', { style: { ...C.input, minWidth: 56 }, type: 'number', min: 0, max: 1440, value: cur.cooldownMinutes, onChange: (ev) => setField('cooldownMinutes', ev.target.value) }),
-            h('span', { style: C.sub }, '分钟回主模型'),
+            h('span', { style: C.sub }, '次（切走后会话保持备选，直到你手动换回或再失败）'),
           ),
           h(
             'div',

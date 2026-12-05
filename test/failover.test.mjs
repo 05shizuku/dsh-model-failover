@@ -755,3 +755,108 @@ test("不同会话的续写计数互不干扰；/status 带 autoContinue 状态"
     assert.equal(body.autoContinue.promptText, "继续")
   }
 })
+
+test("剥图投影可用性钉：image/offload 事件写入后消息块的 offloaded 标记被真实投影处理（防 helper 再丢）", async () => {
+  // 会话里写过 offload 事件且投影真注册了——宿主 deriveMessages 才会把图换占位。
+  // 这条钉的是「投影实现完整」：如果 offloadMessageImages helper 再次缺失，
+  // 假 session 的 append 会因投影抛错而失败，此测试红。
+  const controller = fakePromptController()
+  const { ctx, hooks } = fakeCtx({
+    services: {
+      sessionController: controller,
+      sessions: {
+        registerMessageProjection(proj) {
+          // 记录注册的投影，测试末尾直接调它验证行为
+          ctx.__projection = proj
+          return () => {}
+        },
+      },
+    }
+  })
+  const agent = fakeAgent()
+  apply(ctx, { dataDir: tempDir() })
+  const proj = ctx.__projection
+  assert.ok(proj, "剥图投影已注册")
+  assert.equal(proj.type, "image/offload")
+  // 真实形状的消息（两条 image 块）+ 一个 offload 事件
+  const seq = 221
+  const message = { role: "user", content: [
+    { type: "image", attachment: { id: "a", bytes: 1000 } },
+    { type: "text", text: "截图" },
+    { type: "image", attachment: { id: "b", bytes: 2000 } },
+  ] }
+  const context = { events: [{ type: "user/message", seq, data: message }], baseSeq: seq, nodes: new Set([seq]), messages: new Map() }
+  const out = proj.project({ type: "image/offload", data: { targets: [{ seq, imageIndexes: [1] }] } }, context)
+  const projected = out.get(seq)
+  assert.ok(projected, "投影返回该 seq 的消息")
+  assert.equal(projected.content[2].offloaded, true, "第 2 个图片块被标记 offloaded")
+  assert.equal(projected.content[0].offloaded, undefined, "第 1 个图片块不受影响")
+  assert.equal(projected.content[1].type, "text", "文本块原样")
+  // 输入消息已带 offloaded 标记（重复剥同一张）→ 官方同款校验要抛
+  const preMarked = new Map()
+  preMarked.set(seq, { ...message, content: message.content.map((b, i) => (i === 2 ? { ...b, offloaded: true } : b)) })
+  assert.throws(
+    () => proj.project({ type: "image/offload", data: { targets: [{ seq, imageIndexes: [1] }] } }, { ...context, messages: preMarked }),
+    /already offloaded/,
+    "对已 offloaded 的图重复剥要抛错"
+  )
+  // 幂等重放：同一事件多次 project（宿主恢复时重放），每次从原始消息出发都成功
+  const again = proj.project({ type: "image/offload", data: { targets: [{ seq, imageIndexes: [1] }] } }, context)
+  assert.equal(again.get(seq).content[2].offloaded, true, "纯函数重放幂等")
+})
+
+/* ---------------- 第二轮修复的钉（审查轮发现的问题逐条回收） ---------------- */
+
+test("ignoreCodes 清空 = 回落默认保护（不再存全不忽略）", () => {
+  const r = applyConfigPatch({ ignoreCodes: ["ABORTED"] }, { ignoreCodes: "" })
+  assert.equal(r.ok, true)
+  assert.equal("ignoreCodes" in r.overrides, false, "空串删覆盖层键，回落补丁默认")
+  const r2 = applyConfigPatch({}, { ignoreCodes: [] })
+  assert.equal("ignoreCodes" in r2.overrides, false, "空数组同款")
+  const r3 = applyConfigPatch({}, { ignoreCodes: ["SERVER"] })
+  assert.deepEqual(r3.overrides.ignoreCodes, ["SERVER"], "非空照常存")
+})
+
+test("readJsonSafe：损坏的 config.json 隔离为 .bak（别让下次保存覆盖现场）", async () => {
+  const { mkdtempSync, writeFileSync, readdirSync, existsSync } = await import("node:fs")
+  const dir = mkdtempSync(join(tmpdir(), "ac-bak-"))
+  const file = join(dir, "config.json")
+  writeFileSync(file, "{这不是 JSON")
+  const { apply } = await import("../index.js")
+  const { ctx, hooks } = fakeCtx({ services: {} })
+  apply(ctx, { dataDir: dir })
+  const baks = readdirSync(dir).filter((n) => n.startsWith("config.json") && n.includes(".bak"))
+  assert.equal(baks.length, 1, "损坏文件被隔离为 .bak")
+  assert.equal(existsSync(file), false, "原路径让位给默认值")
+})
+
+test("截断续写的 turn 级幂等：同一回合重复投递不双递", async () => {
+  const controller = fakePromptController()
+  const { ctx, hooks } = fakeCtx({ services: { sessionController: controller } })
+  const agent = fakeAgent()
+  apply(ctx, { dataDir: tempDir() })
+  const emit = makeEmitter(hooks, agent)
+  emit("turn/end", { turn: 10, reason: { kind: "max-tokens" } })
+  emit("turn/end", { turn: 10, reason: { kind: "max-tokens" } }) // 事件重放防护
+  await sleep(20)
+  assert.equal(controller.prompts.length, 1, "同回合重复投递幂等跳过")
+  emit("turn/end", { turn: 11, reason: { kind: "max-tokens" } }) // 新回合正常再续
+  await sleep(20)
+  assert.equal(controller.prompts.length, 2, "新回合的截断照常续写")
+})
+
+test("prompt 同步抛错不占额度（与异步 reject 同款退款）", async () => {
+  let syncThrow = true
+  const controller = { prompts: [], prompt(args) { if (syncThrow) throw new Error("同步炸"); controller.prompts.push(args); return Promise.resolve({ ok: true }) } }
+  const { ctx, hooks } = fakeCtx({ services: { sessionController: controller } })
+  const agent = fakeAgent()
+  apply(ctx, { dataDir: tempDir() })
+  const emit = makeEmitter(hooks, agent)
+  emit("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
+  await sleep(20)
+  syncThrow = false
+  emit("turn/end", { turn: 2, reason: { kind: "max-tokens" } })
+  await sleep(20)
+  assert.equal(controller.prompts.length, 1, "同步炸没占额度，第二次递出")
+  assert.ok(true)
+})

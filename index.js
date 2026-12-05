@@ -47,12 +47,12 @@
 
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
-import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from "node:fs";
 
 export const name = "dsh-model-failover";
 export const inject = ["llm", "webServer", "connection", "sessions", "sessionController"];
 
-const VERSION = "0.3.2"; /* v0.3.2: 补齐 client.js/locale/icon.svg/test 包资产（此前缺失导致 client-modules 组合失败、宿主启动被拖垮） */
+const VERSION = "0.4.0"; /* v0.3.2: 补齐 client.js/locale/icon.svg/test 包资产（此前缺失导致 client-modules 组合失败、宿主启动被拖垮） */
 
 /** 永不切换的失败码：这些失败换模型救不了，或者不该由我们替用户做主。 */
 const DEFAULT_IGNORE_CODES = Object.freeze([
@@ -244,7 +244,8 @@ export function resolveConfig(raw = {}) {
     chain,
     excludeProviders: new Set(asArray(raw.excludeProviders).filter((p) => typeof p === "string" && p)),
     ignoreCodes: new Set(
-      Array.isArray(raw.ignoreCodes)
+      /* 持久化里已存过空数组的旧配置也回落默认保护（2026-12-05 复审建议）：空 = 全不忽略太危险 */
+      Array.isArray(raw.ignoreCodes) && raw.ignoreCodes.length > 0
         ? raw.ignoreCodes.filter((c) => typeof c === "string")
         : DEFAULT_IGNORE_CODES
     )
@@ -271,7 +272,15 @@ export function configToJson(cfg) {
 function readJsonSafe(file, dflt) {
   try {
     return JSON.parse(readFileSync(file, "utf8"));
-  } catch {
+  } catch (err) {
+    /* 文件存在但解析失败 ≠ 不存在：留一份 .bad 隔离现场（别让下次保存把损坏覆盖掉），
+     * 恢复路径靠它。ENOENT（还没写过）是正常首跑，静默。 */
+    if (err?.code !== "ENOENT" && existsSync(file)) {
+      try {
+        renameSync(file, `${file}.bad-${Date.now()}.bak`);
+        console.warn(`[model-failover] ${file} 解析失败，已隔离为 .bak：${err?.message ?? err}`);
+      } catch { /* 隔离不了就静默回落默认 */ }
+    }
     return dflt;
   }
 }
@@ -353,6 +362,13 @@ export function applyConfigPatch(overrides, patch) {
       out[key] = list;
     } else if (key === "ignoreCodes") {
       const list = toStrList(value);
+      if (list !== null && list.length === 0) {
+        /* 清空 = 回落默认保护（与设置页文案一致）：空列表会连「用户主动中止」
+         * 都不忽略，太危险——这里删键回落补丁默认，而不是存全不忽略。 */
+        delete out[key];
+        accepted.push(key);
+        continue;
+      }
       if (!list) {
         bump(key, "要字符串列表");
         continue;
@@ -431,6 +447,33 @@ export function apply(ctx, rawConfig = {}) {
    * image/offload 事件就没有消费者，offloaded 标记永远到不了请求构造，剥图空转
    * （真机实证：01:36/01:52/02:23 三次 422 各写了一条 offload，图却一张没少）。
    * 搬同款投影进来，failover 自洽：事件一写，后续请求里这些图就变占位文本。 */
+  /* 官方同款 helper：把消息里指定序号的 image 块标记 offloaded（纯函数，返回新消息）。
+   * 2026-12-05 修：搬投影时漏了这个 helper——宿主一投影就 ReferenceError（子代理审查抓的）。 */
+  function offloadMessageImages(message, indexes) {
+    let imageIndex = 0;
+    let selected = 0;
+    const visit = (blocks) => {
+      let next;
+      for (const [index, block] of blocks.entries()) {
+        let projected = block;
+        if (block.type === "image") {
+          if (imageIndex === indexes[selected]) {
+            if (block.offloaded === true) throw new Error(`image/offload: image index ${imageIndex} is already offloaded`);
+            projected = { ...block, offloaded: true };
+            selected += 1;
+          }
+          imageIndex += 1;
+        }
+        if (projected !== block) next ??= blocks.slice(0, index);
+        next?.push(projected);
+      }
+      return next ?? blocks;
+    };
+    const content = visit(message.content);
+    if (selected !== indexes.length) throw new Error(`image/offload: image index ${indexes[selected]} does not exist`);
+    return { ...message, content };
+  }
+
   const imageOffloadProjection = {
     type: "image/offload",
     project(event, context) {
@@ -566,7 +609,15 @@ export function apply(ctx, rawConfig = {}) {
     if (hit && now - hit.at < (hit.ok ? MODEL_CACHE_OK_MS : MODEL_CACHE_FAIL_MS)) return hit;
     let out = { at: now, ok: false, ids: [] };
     try {
-      const models = await ctx.llm.listModels(provider);
+      /* 3 秒超时（2026-12-05 审查建议）：一个挂死的 provider 目录请求会把
+       * request-error 救援瀑布和 /models 设置页一起拖住——宁可当它没模型。 */
+      let timer;
+      const models = await Promise.race([
+        ctx.llm.listModels(provider),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("listModels 超时")), 3000);
+        }),
+      ]).finally(() => clearTimeout(timer));
       out = {
         at: now,
         ok: true,
@@ -606,11 +657,14 @@ export function apply(ctx, rawConfig = {}) {
       return { ...cand, why: "chain" };
     }
     if (cfg.autoChain) {
-      for (const p of knownProviders()) {
-        if (p === from.provider || cfg.excludeProviders.has(p)) continue;
-        const { ok, ids } = await providerModels(p);
+      /* 目录并行拉取（2026-12-05 审查建议）：逐 provider 串行 await 会让一个慢端点
+       * 拖住整个救援瀑布——先并行把所有目录要回来再按序挑。 */
+      const providers = knownProviders().filter((p) => p !== from.provider && !cfg.excludeProviders.has(p));
+      const modelLists = await Promise.all(providers.map((p) => providerModels(p)));
+      for (let i = 0; i < providers.length; i++) {
+        const { ok, ids } = modelLists[i];
         if (!ok || !from.model || !ids.includes(from.model)) continue;
-        const cand = { provider: p, model: from.model };
+        const cand = { provider: providers[i], model: from.model };
         if (!eligible(cand, "same-model")) continue;
         return { ...cand, why: "same-model" };
       }
@@ -898,7 +952,7 @@ export function apply(ctx, rawConfig = {}) {
    * 自动往该会话递一条续写消息（sessionController.prompt，与输入框同一条路），
    * 模型接着上次的输出继续，上下文无损。防循环：同一会话连续续写有上限
    * （autoContinue.maxContinues，默认 3），正常完成即清零，递送失败不占额度。 */
-  const continuesBySession = new Map(); // sessionId -> { count }
+  const continuesBySession = new Map(); // sessionId -> { turn, count }
   let promptSeq = 0;
 
   ctx.on("session/event", (session, event) => {
@@ -913,15 +967,20 @@ export function apply(ctx, rawConfig = {}) {
         continuesBySession.delete(sessionId); // 正常完成 → 连续续写计数清零
         return;
       }
-      if (reason.kind !== "max-tokens") return; // error / aborted 一律不管
+      if (reason.kind === "error" || reason.kind === "aborted") {
+        /* 出错/中止结束的会话：条目清掉（顺手防 Map 缓涨），但不触发续写 */
+        continuesBySession.delete(sessionId);
+        return;
+      }
+      if (reason.kind !== "max-tokens") return;
       const turn = event.data?.turn;
 
-      const rec = continuesBySession.get(sessionId) ?? { count: 0 };
-      if (rec.count >= cfg.autoContinue.maxContinues) {
-        warn(
-          `会话 ${routeLabel({ provider: sessionId.slice(0, 12), model: "" }) || sessionId} 第 ${turn} 轮输出再次截断，` +
-            `已连续自动续写 ${rec.count} 次（上限 ${cfg.autoContinue.maxContinues}），停止续写`
-        );
+      const rec = continuesBySession.get(sessionId) ?? { turn: undefined, count: 0 };
+      if (rec.turn === turn) return; // 同一回合的重复投递（事件重放防护）不重复递
+      const maxContinues = cfg.autoContinue.maxContinues ?? 3; // 兜底：配置形状漂移时别退化成无上限续写
+      if (rec.count >= maxContinues) {
+        continuesBySession.set(sessionId, rec);
+        warn(`会话 ${String(sessionId).slice(0, 14)}… 第 ${turn} 轮输出再次截断，已连续自动续写 ${rec.count} 次（上限 ${maxContinues}），停止续写`);
         return;
       }
       const controller = ctx.get?.("sessionController") ?? null;
@@ -929,22 +988,31 @@ export function apply(ctx, rawConfig = {}) {
         warn("sessionController 不可用，无法自动续写");
         return;
       }
+      rec.turn = turn;
       rec.count += 1;
       continuesBySession.set(sessionId, rec);
       promptSeq += 1;
-      const text = `[自动续写 ${rec.count}/${cfg.autoContinue.maxContinues}] ${cfg.autoContinue.promptText}`;
+      const text = `[自动续写 ${rec.count}/${maxContinues}] ${cfg.autoContinue.promptText}`;
       const requestId = `auto-continue-${sessionId}-${turn}-${rec.count}-${promptSeq}`;
-      log(`会话 ${String(sessionId).slice(0, 14)}… 第 ${turn} 轮输出被 maxTokens 截断，自动续写（${rec.count}/${cfg.autoContinue.maxContinues}）`);
-      const p = controller.prompt(
-        {
-          requestId,
-          sessionId,
-          mode: "queue",
-          content: [{ type: "text", text }],
-          clientTimeZone: "Asia/Shanghai"
-        },
-        AbortSignal.timeout(15000)
-      );
+      log(`会话 ${String(sessionId).slice(0, 14)}… 第 ${turn} 轮输出被 maxTokens 截断，自动续写（${rec.count}/${maxContinues}）`);
+      let p;
+      try {
+        p = controller.prompt(
+          {
+            requestId,
+            sessionId,
+            mode: "queue",
+            content: [{ type: "text", text }],
+            clientTimeZone: "Asia/Shanghai"
+          },
+          AbortSignal.timeout(15000)
+        );
+      } catch (syncErr) {
+        /* 同步抛错不占额度（与异步 reject 同款退款） */
+        rec.count -= 1;
+        warn(`自动续写递送失败（会话 ${String(sessionId).slice(0, 14)}…）：${syncErr?.message ?? syncErr}`);
+        return;
+      }
       if (p && typeof p.catch === "function") {
         p.catch((err) => {
           warn(`自动续写递送失败（会话 ${String(sessionId).slice(0, 14)}…）：${err?.message ?? err}`);
@@ -1051,7 +1119,7 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   function buildStatus() {
-    const cfg = getCfg(true);
+    const cfg = getCfg(false); // 5 秒轮询的展示读：走 2 秒 TTL 缓存，别每拍读两次盘
     return {
       ok: true,
       plugin: { name, version: VERSION, uptimeMs: Date.now() - startedAt },
