@@ -29,7 +29,7 @@ NVIDIA NIM 等上游的 content safety screening（`422: input rejected by conte
 
 1. **剥旧图（保住原模型）**：图多被筛是主因（实测 5 张小图 200 / 14 张 422，2MB 纯文本 200）。按 `imageOffload.maxImages`（默认 4 张）+ `maxBytes`（默认 512KB）**双预算**从最旧的图开始剥（`image/offload` 事件协议，账本一字不动，请求里换占位文字），剥完在原模型上接着跑；剥图解决了就摘掉本端点的熔断（端点没坏）。逐 target 提交，某张脏了只跳过那张，不会整批失效。
 2. **同模型换源**：`pickCandidate({sameModelOnly:true})` 只挑「同一个模型、别的 provider」的候选（chain 里同模型的 + autoChain 目录里同模型的），筛按端点，换个 key 有活路。熔断中的源不赌。宿主拒收某个候选（模型下架/不支持）会**继续试下一个**，不会白瞎这一回合。
-3. **同模型备源也尽 → contentFallback 终点兜底**（默认 deepseek-account/deepseek-flash）。
+3. **同模型备源也尽 → contentFallback 终点兜底**（默认 deepseek-account/deepseek-flash）。`contentFallback: null` 只关这一档，不影响第 2 档。
 
 收敛保护：
 
@@ -100,7 +100,7 @@ NVIDIA NIM 等上游的 content safety screening（`422: input rejected by conte
 
 ## 验证
 
-- 单测：`node --test test/`（56 条，三个文件：`failover.test.mjs` 主流程 + `gap.test.mjs` 补洞/回归钉 + `client.test.mjs` 设置页渲染冒烟）。
+- 单测：`node --test test/`（59 条，三个文件：`failover.test.mjs` 主流程 + `gap.test.mjs` 真机形状与边界 + `client.test.mjs` 设置页真渲染/真 payload）。
 - 真机：把某个会话的模型切到一个必失败的 provider/model，发一句话，看日志出现「切到 …」且回复正常；设置页改配置看状态卡变化。
 
 ## 卸载

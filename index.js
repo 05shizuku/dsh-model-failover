@@ -63,7 +63,7 @@ import {
 export const name = "dsh-model-failover";
 export const inject = ["llm", "webServer", "connection", "sessions", "sessionController", "agents"];
 
-const VERSION = "0.6.0"; /* v0.3.2: 补齐 client.js/locale/icon.svg/test 包资产（此前缺失导致 client-modules 组合失败、宿主启动被拖垮） */
+const VERSION = "0.6.1"; /* v0.3.2: 补齐 client.js/locale/icon.svg/test 包资产（此前缺失导致 client-modules 组合失败、宿主启动被拖垮） */
 
 /** 永不切换的失败码：这些失败换模型救不了，或者不该由我们替用户做主。 */
 const DEFAULT_IGNORE_CODES = Object.freeze([
@@ -312,6 +312,22 @@ export function configToJson(cfg) {
     excludeProviders: [...cfg.excludeProviders],
     ignoreCodes: [...cfg.ignoreCodes]
   };
+}
+
+/** 深冻结（宿主契约：派生消息必须不可变）。本模块不引 @deepseek-ai/dsh-util-values
+ *  （插件要能独立加载），自己实现一份；有循环引用就退化成浅冻结。 */
+function deepFreeze(value, seen = new Set()) {
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  for (const key of Object.keys(value)) {
+    try {
+      deepFreeze(value[key], seen);
+    } catch {
+      /* ignore */
+    }
+  }
+  return Object.freeze(value);
 }
 
 /* 读 JSON 配置。
@@ -627,7 +643,7 @@ export function apply(ctx, rawConfig = {}) {
         const message = context.messages.get(seq) ?? (source.type === "user/message" ? source.data : source.data.message);
         const next = offloadMessageImages(message, indexes);
         /* derived message 必须不可变（宿主契约：deriveEventMessage 原样返回它） */
-        messages.set(seq, typeof deepFreeze === "function" ? deepFreeze(next) : Object.freeze(next));
+        messages.set(seq, deepFreeze(next));
       }
       return messages;
     }
@@ -900,7 +916,9 @@ export function apply(ctx, rawConfig = {}) {
        * 子代理的失败本来就该换条路把它跑完），但 turn 级的「代发继续」对子代理是
        * 关掉的（父代理已消费子代理的结果，续写会错位）。别顺手把两边改成一致。 */
       if (screening) {
-        if (cfg.imageOffload?.enabled && !st.offloadRetried) {
+        /* 总闸：contentRescue 关掉时，step 内也不许剥图——那会把不可撤销的
+         * `image/offload` 永久写进账本投影（2026-12-09 复审的 P1）。 */
+        if (cfg.contentRescue?.enabled !== false && cfg.imageOffload?.enabled && !st.offloadRetried) {
           let removed = 0;
           try {
             removed = tryOffloadImagesForAgent(ctx, agent, cfg.imageOffload, sessionId);
@@ -1086,7 +1104,9 @@ export function apply(ctx, rawConfig = {}) {
   const pendingRescueTimers = new Set();
   let disposed = false;
 
-  /** 两张会话表都只增不减会长住内存：超过上限就丢最早的那条（下一轮自然重建）。 */
+  /** 两张会话表都只增不减会长住内存：超过上限就丢最早的那条（下一轮自然重建）。
+   *  Map.set 对已存在的键不移动位置 → 必须 delete 再 set 才是真 LRU，否则可能把
+   *  正处在救援链上的会话淘汰掉（丢 count/tried，救援从头再来）。 */
   function capMap(map, max) {
     while (map.size > max) {
       const oldest = map.keys().next().value;
@@ -1114,6 +1134,11 @@ export function apply(ctx, rawConfig = {}) {
    * 可追溯性交给日志/状态卡/requestId。
    */
   function queueContinue(sessionId, tag, requestText, onFail) {
+    if (disposed) {
+      /* 插件已经卸载：别再往会话里塞消息（宿主会当成本地在世的插件在处理） */
+      if (onFail) onFail();
+      return false;
+    }
     const controller = safeGet("sessionController");
     if (!controller || typeof controller.prompt !== "function") {
       warn("sessionController 不可用，无法自动继续");
@@ -1168,12 +1193,24 @@ export function apply(ctx, rawConfig = {}) {
     /* 同一回合只救一次（2026-12-09 子代理审查抓的）：turn/end 可能被重放或双投递，
      * 不设这道闸就会写两次选择、递两条「继续」，白烧一次救援额度。 */
     if (rec.actedTurn === turn) return;
-    /* 立刻占坑（不是等动作做完才标）：同一回合的 turn/end 可能双投递/重放，两个
-     * setTimeout 会各跑一遍救援——中间那些 await 正是窗口期。 */
-    rec.actedTurn = turn;
+    /* 用 in-flight 锁防重放，而不是入口就写 actedTurn：turn/end 之后 loop 可能在
+     * 同一拍被 wakeDriver 拉回 running（dsh-agent-loop:856-871/896-903），我们要靠
+     * 状态门重排重试——入口占坑会让这次重排永远回不来，救援直接被吞。 */
+    if (rec.inFlight) return;
+    rec.inFlight = true;
     rec.turn = turn;
+    screeningRescue.delete(sessionId); // delete+set = 真正把这条挪到队尾（LRU）
     screeningRescue.set(sessionId, rec);
     capMap(screeningRescue, 200);
+    try {
+      await rescueScreeningTurnInner(session, turn, failure, cfg, rec, short);
+    } finally {
+      rec.inFlight = false;
+    }
+  }
+
+  async function rescueScreeningTurnInner(session, turn, failure, cfg, rec, short) {
+    const sessionId = session?.id;
     const limit = (cfg.maxSwitches ?? 3) <= 0 ? 0 : (cfg.maxSwitches ?? 3) + 2;
     if (limit === 0) {
       rec.lastWhy = "maxSwitches=0（不切换）";
@@ -1195,15 +1232,16 @@ export function apply(ctx, rawConfig = {}) {
     if (typeof agentStatus === "string" && agentStatus !== "idle") {
       const retries = (rec.statusRetries ?? 0) + 1;
       rec.statusRetries = retries;
-      if (retries <= 3) {
-        rec.actedTurn = undefined; // 让这次重排能进来
+      /* running 是暂态：0ms 定时器偶尔抢在 loop 置 idle 之前，之后 wakeDriver 又可能
+       * 把它拉回 running。给足重试窗口（250ms × 12 ≈ 3s），别一次判死。 */
+      if (retries <= 12) {
         const timer = setTimeout(() => {
           pendingRescueTimers.delete(timer);
           if (disposed) return;
           rescueScreeningTurn(session, turn, failure, cfg).catch((err) =>
             warn(`内容筛救援失败，按默认放行：${err?.message ?? err}`)
           );
-        }, 150 * retries);
+        }, 250);
         pendingRescueTimers.add(timer);
         return;
       }
@@ -1256,35 +1294,41 @@ export function apply(ctx, rawConfig = {}) {
         return;
       }
     }
-    if (!cfg.contentFallback) {
-      warn(`${routeLabel(from)} 的内容被上游内容审查拒绝（${code}），没有配兜底模型，不切换`);
-      return;
-    }
-    /* ② 同模型换源（跨回合去重：rec.tried）；③ 都不行走兜底。 */
-    /* 候选循环（2026-12-09 审查）：链首写错一个 provider / 模型下架 / reasoningEffort
-     * 不被支持，宿主 selectModel 会拒——原实现就此放弃本回合，等于白瞎一轮。
-     * 现在按顺序试：同模型备源 → 兜底，最多 4 次，命中即停。 */
+    /* ② 同模型换源（跨回合去重：rec.tried）；③ 都不行走兜底。
+     * 注意：`contentFallback === null`（用户显式关闭兜底）**只挡 ③**，不能把 ② 一起关掉——
+     * 换同模型的另一个源是主力救援路径（2026-12-09 复审抓的 P0）。
+     * 候选循环：链首写错 provider / 模型下架 / reasoningEffort 不支持时宿主会拒收，
+     * 那就试下一个，不要白瞎这一回合；兜底整轮只试一次（fallbackTried）。 */
     const attempts = [];
+    let fallbackTried = false;
     let switchResult = { ok: false, why: "没有候选" };
     let cand = null;
     for (let i = 0; i < 4; i += 1) {
-      const alt = await pickCandidate({ ...st, tried: new Set([...(st.tried ?? []), ...rec.tried, ...attempts.map(routeKey)]) }, from, cfg, { sameModelOnly: true });
-      const next = alt
-        ? { ...alt, why: "content-rescue-same-model" }
-        : (attempts.length === 0 ? { ...cfg.contentFallback, why: "content-rescue-fallback" } : null);
+      const tried = new Set([...(st.tried ?? []), ...rec.tried, ...attempts.map(routeKey)]);
+      const alt = await pickCandidate({ ...st, tried }, from, cfg, { sameModelOnly: true });
+      let next = alt ? { ...alt, why: "content-rescue-same-model" } : null;
+      if (!next && !fallbackTried && cfg.contentFallback) {
+        next = { ...cfg.contentFallback, why: "content-rescue-fallback" };
+        fallbackTried = true;
+      }
       if (!next) break;
-      if (routeKey(next) === routeKey(from)) break;
+      if (routeKey(next) === routeKey(from)) {
+        /* 挑中的就是当前这条（例如兜底就是自己）：这一档没意义，若还有下一档就继续 */
+        if (next.why === "content-rescue-fallback") break;
+        continue;
+      }
       if (attempts.some((a) => routeKey(a) === routeKey(next))) break;
       attempts.push(next);
       switchResult = await selectRoute(sessionId, agent, next);
+      if (disposed) return; // 飞行中卸载：别再往下写
       if (switchResult.ok) {
         cand = next;
         break;
       }
-      /* 超时说明宿主那边可能还在写（后台 work 没取消）：再试下一个候选会写出
-       * 第二条互相打架的 selection，宁可停手等下一回合。 */
+      /* 超时 = 未决：宿主那边可能还在按序写 selection（按 agent 串行），
+       * 再试下一个会写出第二条互相打架的选择，宁可停手等下一回合。 */
       if (/没确认切换|没在 \d+ms 内/.test(String(switchResult.why ?? ""))) break;
-      rec.tried.add(routeKey(next)); // 这个源宿主拒收，别在同一回合再选它
+      rec.tried.add(routeKey(next)); // 宿主拒收这个源，别在同一回合再选它
       warn(`没能切到 ${routeLabel(next)}（${switchResult.why}），试下一个候选`);
     }
     if (!cand || !switchResult.ok) {
@@ -1390,9 +1434,11 @@ export function apply(ctx, rawConfig = {}) {
       rec.count += 1;
       continuesBySession.set(sessionId, rec);
       capMap(continuesBySession, 200);
-      log(`会话 ${String(sessionId).slice(0, 14)}… 第 ${turn} 轮输出被 maxTokens 截断，自动续写（${rec.count}/${maxContinues}）`);
       const text = cfg.autoContinue.promptText;
-      if (!queueContinue(sessionId, `continue-${turn}-${rec.count}`, text)) rec.count -= 1; // 没递进去不占额度
+      log(`会话 ${String(sessionId).slice(0, 14)}… 第 ${turn} 轮输出被 maxTokens 截断，自动续写（${rec.count}/${maxContinues}）`);
+      queueContinue(sessionId, `continue-${turn}-${rec.count}`, text, () => {
+        rec.count = Math.max(0, rec.count - 1); // 没递进去不占额度
+      });
     } catch (err) {
       warn(`处理会话事件失败，按默认放行：${err?.message ?? err}`);
     }

@@ -79,6 +79,30 @@ function texts(node, out = []) {
   return out;
 }
 
+/** 收集树里所有「元素」（有 type 的对象），函数组件就地展开。 */
+function collect(node, out = []) {
+  if (node === null || node === undefined || node === false) return out;
+  if (Array.isArray(node)) {
+    for (const child of node) collect(child, out);
+    return out;
+  }
+  if (typeof node !== "object") return out;
+  if (typeof node.type === "function") {
+    const kids = node.children ?? [];
+    return collect(node.type({ ...(node.props ?? {}), children: kids.length === 1 ? kids[0] : kids }), out);
+  }
+  out.push(node);
+  for (const child of node.children ?? []) collect(child, out);
+  return out;
+}
+
+/** fetch 的最小响应形状。 */
+const okJson = (obj, status = 200) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => obj,
+});
+
 const STATUS = {
   ok: true,
   plugin: { name: "dsh-model-failover", version: "0.5.0", uptimeMs: 60_000 },
@@ -123,7 +147,11 @@ const DIR = {
 };
 
 test("client.js：BodySection 能完整渲染一次（TDZ / undefined 属性类故障的兜网）", () => {
-  const react = makeReact([STATUS, "", "", "", null, DIR]);
+  /* BodySection 有 7 个 useState，顺序必须对齐：
+     status / error / saveError / busy / notice / form / dir
+     （以前只 seed 6 个，DIR 落到了 form 上、dir 永远是「正在读目录」，
+     目录与勾选区一行都没渲染——测试还全绿，这是最典型的假绿）。 */
+  const react = makeReact([STATUS, "", "", "", "", null, DIR]);
   const mod = loadClient(react);
   assert.equal(typeof mod.apply, "function", "导出 apply");
   assert.deepEqual(mod.inject, ["slots"], "注入 slots 服务");
@@ -140,6 +168,68 @@ test("client.js：BodySection 能完整渲染一次（TDZ / undefined 属性类�
   assert.match(all, /b\/m1/, "救援链的落点可见");
   assert.match(all, /自动救援/, "救援总开关在设置页");
   assert.match(all, /输出被 token 上限截断时自动续写/, "续写开关在");
+  /* 真渲染的硬指标：目录与勾选区必须真的出现（seed 错位时就没了） */
+  assert.match(all, /nvmine\/z-ai\/glm-5\.3-flash/, "配置里但不在目录里的链项要显示");
+  assert.match(all, /整组不切/, "provider 分组渲染了");
+  assert.match(all, /故障转移顺序/, "勾选顺序摘要渲染了");
+  const checkboxes = collect(tree).filter((n) => n.props?.type === "checkbox");
+  assert.ok(checkboxes.length >= 8, `复选框数量太少（${checkboxes.length}）——目录区可能没渲染`);
+  const previews = collect(tree).filter((n) => String(n.props?.style?.display) === 'inline-flex' && n.props?.style?.gap === 2);
+  assert.equal(previews.length, 0, "没勾选任何链项时不该出现上下移按钮");
+});
+
+test("client.js：点「保存」真的发出 10 个键（含 contentRescue），且不带死键", async () => {
+  const posted = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/config") && init?.method === "POST") {
+      posted.push(JSON.parse(init.body));
+      return okJson({ ok: true, accepted: ["x"], rejected: [], effective: STATUS.config.effective, overrides: {} });
+    }
+    return okJson(STATUS);
+  };
+  try {
+    const react = makeReact([STATUS, "", "", "", "", null, DIR]);
+    const mod = loadClient(react);
+    react.__reset();
+    const tree = mod.BodySection();
+    const saveBtn = collect(tree).find((n) => n.type === "button" && (n.children ?? []).includes("保存"));
+    assert.ok(saveBtn, "找到保存按钮");
+    await saveBtn.props.onClick();
+    assert.equal(posted.length, 1, "发了一次 POST");
+    assert.deepEqual(
+      Object.keys(posted[0]).sort(),
+      ["autoChain", "autoContinue", "breakerMinutes", "chain", "contentRescue", "enabled", "excludeProviders", "ignoreCodes", "imageOffload", "maxSwitches"],
+      "payload 键集合（cooldownMinutes / contentFallback 由覆盖层与 patch 管，故意不发）",
+    );
+    assert.deepEqual(posted[0].contentRescue, { enabled: true });
+    assert.deepEqual(posted[0].imageOffload, { enabled: true, maxImages: 4, maxBytes: 524288 });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("client.js：数字项留空 → 当场报错且一个键都不发（不再静默归零）", async () => {
+  const posted = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/config") && init?.method === "POST") {
+      posted.push(JSON.parse(init.body));
+    }
+    return okJson(STATUS);
+  };
+  try {
+    const formWithEmptyMax = { ...{}, maxSwitches: "" };
+    const react = makeReact([STATUS, "", "", "", "", formWithEmptyMax, DIR]);
+    const mod = loadClient(react);
+    react.__reset();
+    const tree = mod.BodySection();
+    const saveBtn = collect(tree).find((n) => n.type === "button" && (n.children ?? []).includes("保存"));
+    await saveBtn.props.onClick();
+    assert.equal(posted.length, 0, "校验没过就不许发 POST");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 test("client.js：apply 把设置卡挂进 settings.section（含 order 与 label）", () => {
@@ -168,29 +258,30 @@ test("client.js：apply 把设置卡挂进 settings.section（含 order 与 labe
   assert.equal(reg.component, mod.BodySection);
 });
 
-test("client.js：configToJson 的键都被表单认识（新增配置项不会被设置页写丢）", async () => {
+test("client.js：effective 的每个顶层键要么进 payload、要么明确由覆盖层管", async () => {
   const { resolveConfig, configToJson, applyConfigPatch } = await import("../index.js");
-  const react = makeReact([STATUS, "", "", "", null, DIR]);
-  const mod = loadClient(react);
-  const source = readFileSync(join(here, "..", "client.js"), "utf8");
 
-  /* 一个「设置页保存一次」的 payload 至少要覆盖 effective 里的每个顶层键，
-   * 否则用户点一次保存就会把没进表单的配置项按旧默认写进覆盖层。 */
+  /* payload 的键集合由上面「点保存」的用例钉住（真发出去的东西）；
+   * 这里钉的是另一件事：effective 里出现的每个键都必须被分类，
+   * 免得将来新增配置项时既没进 payload 也没登记，悄悄丢失。 */
   const effective = configToJson(resolveConfig({}));
-  const inPayload = [
+  const inPayload = new Set([
     "enabled", "autoChain", "maxSwitches", "breakerMinutes", "excludeProviders",
     "ignoreCodes", "contentRescue", "imageOffload", "autoContinue", "chain",
-  ];
-  for (const key of inPayload) {
-    assert.ok(key in effective, `effective 里有 ${key}`);
-    assert.ok(source.includes(key), `client.js 保存 payload 覆盖了 ${key}`);
+  ]);
+  const managedElsewhere = new Set([
+    "cooldownMinutes", // 0.3.x 遗留，已无行为读取（只在 patch/旧覆盖层里兼容保留）
+    "contentFallback", // 只能整键回落默认；UI 暂不提供编辑
+  ]);
+  for (const key of Object.keys(effective)) {
+    assert.ok(
+      inPayload.has(key) || managedElsewhere.has(key),
+      `${key} 既不在保存 payload 里，也没登记为「由覆盖层/patch 管」——新增配置项时请归位`,
+    );
   }
-  // 死键不该再写进覆盖层（cooldownMinutes 已不参与任何决策）
-  assert.ok(!/cooldownMinutes:\s*Number\(cur\.cooldownMinutes\)/.test(source), "别再写死键 cooldownMinutes");
 
   // 保存一次能通过的补丁：contentRescue 会被收下
   const saved = applyConfigPatch({}, { contentRescue: { enabled: false } });
   assert.equal(saved.ok, true);
   assert.deepEqual(saved.overrides.contentRescue, { enabled: false });
-  void mod;
 });

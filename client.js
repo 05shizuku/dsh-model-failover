@@ -83,6 +83,16 @@ window.__ModuleLoader__.load({
       },
       groupHead: { fontSize: 12, fontWeight: 600, opacity: 0.8 },
       chip: { display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer', opacity: 0.92 },
+      miniBtn: {
+        fontSize: 11,
+        lineHeight: 1,
+        padding: '1px 4px',
+        borderRadius: 4,
+        border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.28))',
+        background: 'transparent',
+        color: 'inherit',
+        cursor: 'pointer',
+      },
       chips: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px' },
     }
 
@@ -136,8 +146,16 @@ window.__ModuleLoader__.load({
       for (const e of configured ?? []) byKey.set(ck(e.provider, e.model), e)
       for (const key of sel) {
         const e = byKey.get(key)
-        if (e) chain.push(`${e.provider}/${e.model}`)
-        else chain.push(key)
+        if (e) {
+          chain.push(`${e.provider}/${e.model}`)
+          continue
+        }
+        /* 目录里也没有、配置里也没有（勾了之后目录刷新丢了）：把内部键拆回
+         * provider/model，绝不能把带 \u0000 的原键发出去——服务端按第一个 "/" 切，
+         * 模型名里的 "/" 会把 provider 切脏、整条被静默丢弃。 */
+        const raw = String(key)
+        const i = raw.indexOf('\u0000')
+        if (i > 0 && i < raw.length - 1) chain.push(`${raw.slice(0, i)}/${raw.slice(i + 1)}`)
       }
       return chain
     }
@@ -154,12 +172,16 @@ window.__ModuleLoader__.load({
       const loadDir = useCallback(async () => {
         setDir((d) => ({ ...d, busy: true }))
         try {
-          const r = await fetch(API + '/models', { headers: { accept: 'application/json' } })
+          const r = await fetch(API + '/models', {
+            headers: { accept: 'application/json' },
+            signal: AbortSignal.timeout(20000),
+          })
           if (!r.ok) throw new Error(`HTTP ${r.status}`)
           const j = await r.json()
           setDir({ rows: Array.isArray(j.providers) ? j.providers : [], error: '', busy: false })
         } catch (err) {
-          setDir({ rows: null, error: String(err?.message ?? err), busy: false })
+          /* 读失败别把上一版目录丢掉：勾选区还在，用户仍能看见/取消已有选择。 */
+          setDir((d) => ({ rows: d.rows, error: String(err?.message ?? err), busy: false }))
         }
       }, [])
 
@@ -169,7 +191,10 @@ window.__ModuleLoader__.load({
 
       const load = useCallback(async () => {
         try {
-          const r = await fetch(API + '/status', { headers: { accept: 'application/json' } })
+          const r = await fetch(API + '/status', {
+            headers: { accept: 'application/json' },
+            signal: AbortSignal.timeout(8000),
+          })
           if (!r.ok) throw new Error(`HTTP ${r.status}`)
           const j = await r.json()
           setStatus(j)
@@ -187,6 +212,7 @@ window.__ModuleLoader__.load({
 
       const saveConfig = useCallback(
         async (payload) => {
+          if (busy === 'config') return // 并发闸：同 tick 双击「保存」/「回落默认」会打两个 POST
           setBusy('config')
           setNotice('')
           setSaveError('')
@@ -195,13 +221,17 @@ window.__ModuleLoader__.load({
               method: 'POST',
               headers: { 'content-type': 'application/json', accept: 'application/json' },
               body: JSON.stringify(payload),
+              signal: AbortSignal.timeout(15000),
             })
             const j = await r.json().catch(() => ({}))
             if (j.rejected?.length) {
               /* 保存被拒的文案单独存：5 秒轮询的 load() 成功会清 error，不能让它顺手清掉 */
               setSaveError(j.rejected.map((x) => `${x.key}：${x.why}`).join('；'))
             } else if (j.ok) {
-              setNotice('改好了，立刻生效')
+              setNotice(j.accepted?.includes('reset') ? '覆盖层已清空，全部回落默认' : '改好了，立刻生效')
+              await load() // 先让 status 刷新…
+              setForm(null) // …再回到「以服务端为准」，否则脏表单会把刚保存的值又写回去
+              return
             } else if (!r.ok) {
               setSaveError(`保存没送到（HTTP ${r.status}）：${j.error ?? '宿主没给原因'}`)
             } else {
@@ -214,7 +244,7 @@ window.__ModuleLoader__.load({
             setBusy('')
           }
         },
-        [load],
+        [load, busy],
       )
 
       if (!status) {
@@ -231,7 +261,6 @@ window.__ModuleLoader__.load({
         enabled: Boolean(cfg.enabled),
         autoChain: Boolean(cfg.autoChain),
         maxSwitches: cfg.maxSwitches ?? 8,
-        cooldownMinutes: cfg.cooldownMinutes ?? 10,
         breakerMinutes: cfg.breakerMinutes ?? 5,
         excludeSet: new Set(cfg.excludeProviders ?? []),
         ignoreCodes: (cfg.ignoreCodes ?? []).join('、'),
@@ -260,7 +289,7 @@ window.__ModuleLoader__.load({
         : rescueChains.length
           ? `${rescueChains.length} 条在救援链上：${rescueChains
               .slice(0, 2)
-              .map((r) => `${String(r.sessionId).slice(-8)}（第 ${r.count} 次${r.lastTo ? ` · ${r.lastTo}` : ''}）`)
+              .map((r) => `${String(r.sessionId).slice(-8)}（第 ${r.count} 次${r.lastTo ? ` · ${r.lastTo}` : ''}${r.lastWhy ? ` · ${r.lastWhy}` : ''}）`)
               .join('、')}${rescueChains.length > 2 ? ' 等' : ''}`
           : '开着，当前没有在救的会话'
 
@@ -273,8 +302,21 @@ window.__ModuleLoader__.load({
        * 被摘掉之后，这个排除永远取消不了（只能手改 config.json）。 */
       const dirProviders = new Set(dirRows.map((r) => r.provider))
       const staleExcludes = [...excludedSet].filter((p) => !dirProviders.has(p))
-      /* 勾选顺序就是故障转移顺序：给每个已勾的项标个号，别让「取消再勾」悄悄换序 */
-      const chainOrder = new Map([...(cur.chainSel ?? [])].map((k, i) => [k, i + 1]))
+      /* 勾选顺序就是故障转移顺序：给每个已勾的项标号，并允许显式上移/下移，
+       * 别让「取消再勾」把顺序悄悄改掉却看不出来。 */
+      const chainArr = [...(cur.chainSel ?? [])]
+      const orderOf = (k) => chainArr.indexOf(k) + 1
+      const moveChain = (k, delta) => {
+        const next = [...chainArr]
+        const i = next.indexOf(k)
+        const j = i + delta
+        if (i < 0 || j < 0 || j >= next.length) return
+        ;[next[i], next[j]] = [next[j], next[i]]
+        setField('chainSel', new Set(next))
+      }
+      const chainSummary = chainFromSelection(cur.chainSel ?? new Set(), dirRows, cfg.chain)
+        .map((e) => e.model ? `${e.provider}/${e.model}` : String(e))
+        .join(' → ')
       const toggleChain = (provider, model) => {
         const next = new Set(cur.chainSel ?? [])
         const k = ck(provider, model)
@@ -431,7 +473,7 @@ window.__ModuleLoader__.load({
               'div',
               { style: C.row },
               h('span', { style: C.sub }, '备选模型（勾了才可能切过去；先勾的先试，一个都没勾就只靠自动找同模型备用源）'),
-              h('button', { style: { ...C.btn, fontSize: 11, padding: '2px 8px' }, disabled: dir.busy, onClick: () => void loadDir() }, dir.busy ? '刷新中…' : '刷新目录'),
+              h('button', { type: 'button', style: { ...C.btn, fontSize: 11, padding: '2px 8px' }, disabled: dir.busy, onClick: () => void loadDir() }, dir.busy ? '刷新中…' : '刷新目录'),
             ),
             !dir.rows
               ? h('div', { style: C.sub }, dir.error ? `目录读不到：${dir.error}（点「刷新目录」再试）` : '正在读模型目录……首次可能要几秒（要问一遍各家 provider）。')
@@ -460,16 +502,48 @@ window.__ModuleLoader__.load({
                             { style: { ...C.chips, opacity: excluded ? 0.4 : 1 } },
                             row.models.map((m) => {
                               const k = ck(row.provider, m)
+                              const picked = (cur.chainSel ?? new Set()).has(k)
                               return h(
                                 'label',
                                 { key: k, style: C.chip },
-                                h('input', { type: 'checkbox', checked: (cur.chainSel ?? new Set()).has(k), onChange: () => toggleChain(row.provider, m) }),
-                                m,
+                                h('input', { type: 'checkbox', checked: picked, onChange: () => toggleChain(row.provider, m) }),
+                                picked ? `${orderOf(k)}. ${m}` : m,
+                                picked
+                                  ? h('span', {
+                                      style: { display: 'inline-flex', gap: 2, marginLeft: 4 },
+                                      children: [
+                                        h('button', { type: 'button', style: C.miniBtn, title: '往前挪一位', onClick: (ev) => { ev.preventDefault(); moveChain(k, -1) } }, '↑'),
+                                        h('button', { type: 'button', style: C.miniBtn, title: '往后挪一位', onClick: (ev) => { ev.preventDefault(); moveChain(k, 1) } }, '↓'),
+                                      ],
+                                    })
+                                  : null,
                               )
                             }),
                           ),
                     )
                   }),
+            chainSummary
+              ? h('div', { style: { ...C.sub, marginTop: 2 } }, `故障转移顺序：${chainSummary}`)
+              : null,
+            staleExcludes.length
+              ? h(
+                  'div',
+                  { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+                  h('div', { style: C.groupHead }, '已排除、但当前目录里看不到的 provider（勾掉才会重新参与切换）'),
+                  h(
+                    'div',
+                    { style: C.chips },
+                    staleExcludes.map((p) =>
+                      h(
+                        'label',
+                        { key: p, style: C.chip, title: '不在当前目录里：勾掉后它会重新参与候选' },
+                        h('input', { type: 'checkbox', checked: true, onChange: () => toggleExclude(p) }),
+                        `${p}（不在目录）`,
+                      ),
+                    ),
+                  ),
+                )
+              : null,
             extras.length
               ? h(
                   'div',
@@ -504,15 +578,16 @@ window.__ModuleLoader__.load({
                    * 都变成 0，而服务端 0 全部合法 —— 用户清空一个格子就等于静默关掉
                    * 该项功能（最大切换次数=0、续写上限=0、字节预算=0 的语义还各不相同）。
                    * 现在：空/非法就当场说清楚，并且一个键都不发（避免半截保存）。 */
-                  const intField = (label, value, min, max, { allowEmptyToZero = false } = {}) => {
+                  const intField = (label, value, min, max) => {
                     const s = String(value ?? '').trim()
                     if (s === '') {
-                      if (allowEmptyToZero) return 0
+                      setNotice('')
                       setSaveError(`${label}：不能空着（要 ${min}–${max} 的整数）`)
                       return null
                     }
                     const n = Number(s)
                     if (!Number.isFinite(n) || Math.floor(n) !== n || n < min || n > max) {
+                      setNotice('')
                       setSaveError(`${label}：要 ${min}–${max} 的整数（现在填的是「${s}」）`)
                       return null
                     }
@@ -530,6 +605,7 @@ window.__ModuleLoader__.load({
                   if (maxContinues === null) return
                   const promptText = String(cur.autoContinueText ?? '').trim()
                   if (promptText === '') {
+                    setNotice('')
                     setSaveError('续写指令：不能空着（清空会被服务端换回「继续」）')
                     return
                   }
@@ -559,7 +635,7 @@ window.__ModuleLoader__.load({
               },
               '保存',
             ),
-            h('button', { style: C.btn, onClick: () => setForm(null) }, '还原'),
+            h('button', { type: 'button', style: C.btn, onClick: () => setForm(null) }, '还原'),
             h(
               'button',
               {

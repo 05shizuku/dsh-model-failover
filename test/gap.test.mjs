@@ -7,15 +7,25 @@
  *  ② sessionController.prompt(request, signal) 第一行就是 signal.throwIfAborted()，夹具照抄；
  *  ③ 只钉结论（哪条通道被调用、几次、计数与上限、promptText），不钉中文档位文案。
  */
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, writeFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apply, applyConfigPatch, configToJson, resolveConfig } from "../index.js";
 
-const tempDir = () => mkdtempSync(join(tmpdir(), "mfo-gap-"));
+const tempDirs = [];
+const tempDir = () => {
+  const dir = mkdtempSync(join(tmpdir(), "mfo-gap-"));
+  tempDirs.push(dir);
+  return dir;
+};
+after(() => {
+  for (const dir of tempDirs) {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});
 /** 干跑宏任务：不依赖机器快慢，比睡 20ms 稳。 */
 const flush = async (rounds = 4) => {
   for (let i = 0; i < rounds; i += 1) await new Promise((r) => setTimeout(r, 0));
@@ -282,8 +292,30 @@ test("contentRescue.enabled=false：422 一律不动作", async () => {
   assert.deepEqual(ops(controller.calls), []);
 });
 
-test("dispose 之后 pending 的救援不得再动会话", async () => {
+test("contentFallback=null 只关兜底，不连坐「同模型换源」（复审抓的 P0）", async () => {
   const controller = hostController();
+  const agent = hostAgent("s1");
+  const { ctx, hooks } = hostCtx({
+    providers: ["a", "b"], models: { a: ["m1"], b: ["m1"] },
+    services: { sessionController: controller, agents: { get: () => agent } }
+  });
+  apply(ctx, { dataDir: tempDir(), imageOffload: { enabled: false }, contentFallback: null });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
+  emitTurnEnd(hooks, hostSession({ id: "s1" }), { turn: 1, reason: { kind: "error", error: screening422() } });
+  await flush();
+  assert.deepEqual(ops(controller.calls), ["selectModel", "prompt"], "兜底关了也要换同模型的另一个源");
+  assert.equal(controller.calls[0].provider, "b");
+});
+
+test("dispose 时正在飞行中的救援不得再动会话", async () => {
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const controller = hostController();
+  const realSelect = controller.selectModel;
+  controller.selectModel = async (req) => {
+    await gate; // 卡在 await 中间，模拟宿主那边迟迟不返回
+    return realSelect(req);
+  };
   const agent = hostAgent("s1");
   const { ctx, hooks, dispose } = hostCtx({
     providers: ["a", "b"], models: { a: ["m1"], b: ["m1"] },
@@ -292,9 +324,11 @@ test("dispose 之后 pending 的救援不得再动会话", async () => {
   apply(ctx, { dataDir: tempDir(), imageOffload: { enabled: false } });
   await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
   emitTurnEnd(hooks, hostSession({ id: "s1" }), { turn: 1, reason: { kind: "error", error: screening422() } });
+  await flush(); // 让救援进到 await 里面
   dispose();
+  release();
   await flush();
-  assert.deepEqual(ops(controller.calls), [], "卸载后不许 selectModel / prompt");
+  assert.equal(promptsOf(controller.calls).length, 0, "卸载后不许再递「继续」");
 });
 
 /* ---------------- HTTP / 配置层 ---------------- */
@@ -311,9 +345,14 @@ test("/config 的异常路径：非 JSON 400、超大 body 413、方法 405、�
   assert.ok(handler, "/config 路由没挂上");
 
   const mkRes = () => ({
-    code: 0, body: "", writableEnded: false, headersSent: false,
-    writeHead(c) { this.code = c; },
-    end(b) { this.body = b ?? ""; this.writableEnded = true; }
+    code: 0, body: "", writableEnded: false, headersSent: false, endCount: 0,
+    writeHead(c) { this.code = c; this.headersSent = true; },
+    end(b) {
+      if (this.writableEnded) throw new Error("double end"); // send() 的护栏：真机上会 ERR_HTTP_HEADERS_SENT
+      this.endCount += 1;
+      this.body = b ?? "";
+      this.writableEnded = true;
+    }
   });
   const mkReq = (method, chunks = []) => {
     const req = new EventEmitter();
@@ -328,12 +367,21 @@ test("/config 的异常路径：非 JSON 400、超大 body 413、方法 405、�
   let res = mkRes();
   await handler(mkReq("POST", [Buffer.from("not json")]), res);
   assert.equal(res.code, 400);
+  assert.equal(res.endCount, 1, "只发一次响应");
   assert.match(JSON.parse(res.body).error, /正文不是 JSON/);
 
-  // ② 超过 1MB → 413（不掐连接，客户端能拿到原因）
+  // ② 超过 1MB → 413（多 chunk 累积，不掐连接）
   res = mkRes();
-  await handler(mkReq("POST", [Buffer.alloc(1_000_001, 0x7b)]), res);
+  await handler(mkReq("POST", Array.from({ length: 20 }, () => Buffer.alloc(64 * 1024, 0x7b))), res);
   assert.equal(res.code, 413);
+  assert.equal(res.endCount, 1);
+
+  // ②b 客户端中途断开 → 499（readBody 的 close 分支）
+  res = mkRes();
+  const aborted = mkReq("POST");
+  queueMicrotask(() => aborted.emit("close"));
+  await handler(aborted, res);
+  assert.equal(res.code, 499, "断开也要回一个明确状态，别让 handler 永悬");
 
   // ③ 中文跨 chunk 切断 → 整段还原（读 Buffer 再解码）
   const payload = Buffer.from(JSON.stringify({ autoContinue: { promptText: "接着写🙂" } }), "utf8");

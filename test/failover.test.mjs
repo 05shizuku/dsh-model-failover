@@ -8,16 +8,30 @@
  * - 普通失败受 maxSwitches 预算约束，预算尽不再切。
  * 跑法：node --test test/failover.test.mjs
  */
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apply, applyConfigPatch, configToJson, resolveConfig } from "../index.js";
 
 /** 临时数据目录：让 apply 别读真机 ~/.dsh/.dsh-model-failover/config.json 的覆盖层。 */
-const tempDir = () => mkdtempSync(join(tmpdir(), "mfo-test-"))
+const tempDirs = []
+const tempDir = () => {
+  const dir = mkdtempSync(join(tmpdir(), "mfo-test-"))
+  tempDirs.push(dir)
+  return dir
+}
+after(() => {
+  for (const dir of tempDirs) {
+    try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+})
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** 干跑宏任务：不依赖机器快慢，比 sleep(20) 稳（后者在负载高的机器上会偶发红）。 */
+const flush = async (rounds = 8) => {
+  for (let i = 0; i < rounds; i += 1) await new Promise((r) => setTimeout(r, 0));
+};
 
 /** 造一个假 ctx：ctx.on 记录监听；调用方手动按洋葱顺序调用监听器。
  *  默认带一个 sessionController（2026-12-09 审查要求）：宿主真正的切换通道是
@@ -310,7 +324,7 @@ test("兜底路由与故障路由相同时不空转切换（turn 级救援）", 
   await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
   const emit = makeEmitter(hooks, agent);
   emit("turn/end", { turn: 1, reason: { kind: "error", error: screening422() } });
-  await sleep(20);
+  await flush();
   assert.equal(controller.selections.length, 0, "兜底就是自己 → 不写选择");
   assert.equal(controller.prompts.length, 0, "没救成就不递继续");
   assert.ok(logs.some((l) => l.includes("没有能切成功的候选")), "日志说明收敛原因");
@@ -626,7 +640,7 @@ test("turn 级 422 救援：同模型换源优先，切完自动递「继续」"
   const emit = makeEmitter(hooks, agent);
 
   emit("turn/end", { turn: 5, reason: { kind: "error", error: screening422() } });
-  await sleep(20);
+  await flush();
   assert.deepEqual(controller.selections.map(routeOf), ["b/m1"], "同模型的另一个源（换个 key 有活路）");
   assert.equal(controller.selections[0].sessionId, "s1", "走会话级选择通道");
   assert.equal(controller.prompts.length, 1, "切完递一条「继续」把回合接上");
@@ -650,7 +664,7 @@ test("turn 级 422 救援：没有同模型备源 → contentFallback 终点兜�
   const emit = makeEmitter(hooks, agent);
 
   emit("turn/end", { turn: 3, reason: { kind: "error", error: screening422() } });
-  await sleep(20);
+  await flush();
   assert.deepEqual(controller.selections.map(routeOf), [routeOf(CONTENT_FALLBACK)]);
   assert.equal(controller.prompts[0].content[0].text, "继续");
   assert.ok(logs.some((l) => l.includes("内容审查兜底")), "日志说明落到了兜底档");
@@ -668,11 +682,11 @@ test("turn 级 422 救援：已经在兜底上还被筛 → 不空转（挑中�
   await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
   const emit = makeEmitter(hooks, agent);
   emit("turn/end", { turn: 1, reason: { kind: "error", error: screening422() } });
-  await sleep(20);
+  await flush();
   assert.equal(controller.selections.length, 1);
   // 兜底路由轮到自己被筛：from == contentFallback → 不再写 selection、不再递继续
   emit("turn/end", { turn: 2, reason: { kind: "error", error: screening422() } });
-  await sleep(20);
+  await flush();
   assert.equal(controller.selections.length, 1, "不重复写选择");
   assert.ok(logs.some((l) => l.includes("没有能切成功的候选")), "日志说明收敛");
 });
@@ -690,7 +704,7 @@ test("turn 级 422 救援：图片超限时先剥最旧的图保住原模型，�
   await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
   const emit = makeEmitter(hooks, session);
   emit("turn/end", { turn: 1, reason: { kind: "error", error: screening422() } });
-  await sleep(20);
+  await flush();
   assert.equal(session.appends.length, 1, "写了一条 image/offload");
   assert.equal(session.appends[0].type, "image/offload");
   // 6 张 × 200KB = 1.2MB：剥到剩 2 张（0.4MB ≤ 512KB 且 2 ≤ 4）→ 剥最旧的 4 张
@@ -716,10 +730,10 @@ test("turn 级 422 救援：剥到上限仍被筛 → 退回换模型", async ()
   await req({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
   const emit = makeEmitter(hooks, session);
   emit("turn/end", { turn: 1, reason: { kind: "error", error: screening422() } }); // 6→2，保住模型
-  await sleep(20);
+  await flush();
   await req({ agent, turn: 2, step: 1 }, async () => ({ ...base }));
   emit("turn/end", { turn: 2, reason: { kind: "error", error: screening422() } }); // 已在预算内，没得剥 → 切模型
-  await sleep(20);
+  await flush();
   assert.equal(session.appends.length, 1, "只剥了一次（第二次已在上限内）");
   assert.deepEqual(controller.selections.map(routeOf), [routeOf(CONTENT_FALLBACK)], "第二次退到换模型");
   assert.equal(controller.prompts.length, 2, "两次都递了「继续」");
@@ -738,7 +752,7 @@ test("turn 级 422 救援：拿不到会话模型切换通道时只告警不崩"
   await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
   const emit = makeEmitter(hooks, agent);
   emit("turn/end", { turn: 1, reason: { kind: "error", error: screening422() } });
-  await sleep(20);
+  await flush();
   assert.ok(logs.some((l) => l.includes("没能切到")), "给出可操作告警");
   assert.ok(
     logs.some((l) => l.includes("宿主没有")),
@@ -763,7 +777,7 @@ test("turn 级 422 救援：子代理会话与普通错误都不动", async () =
   // 普通错误（非内容筛）也不该触发救援
   const emitMain = makeEmitter(hooks, agent);
   emitMain("turn/end", { turn: 1, reason: { kind: "error", error: { code: "SERVER", message: "500" } } });
-  await sleep(20);
+  await flush();
   assert.equal(controller.selections.length, 0, "子代理不换源");
   assert.equal(controller.prompts.length, 0, "普通错误不递继续");
 });
@@ -781,17 +795,17 @@ test("turn 级 422 救援：连续救援有硬顶，达上限后停手", async (
   const emit = makeEmitter(hooks, agent);
   await req({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
   emit("turn/end", { turn: 1, reason: { kind: "error", error: screening422() } }); // → b/m1
-  await sleep(20);
+  await flush();
   await req({ agent, turn: 2, step: 1 }, async () => ({ ...base }));
   emit("turn/end", { turn: 2, reason: { kind: "error", error: screening422() } }); // → c/m1
-  await sleep(20);
+  await flush();
   await req({ agent, turn: 3, step: 1 }, async () => ({ ...base }));
   emit("turn/end", { turn: 3, reason: { kind: "error", error: screening422() } }); // → 兜底
-  await sleep(20);
+  await flush();
   assert.deepEqual(controller.selections.map(routeOf), ["b/m1", "c/m1", routeOf(CONTENT_FALLBACK)]);
   await req({ agent, turn: 4, step: 1 }, async () => ({ ...base }));
   emit("turn/end", { turn: 4, reason: { kind: "error", error: screening422() } }); // 第 4 次被硬顶挡住
-  await sleep(20);
+  await flush();
   assert.equal(controller.selections.length, 3, "达上限后不再切");
   assert.ok(logs.some((l) => l.includes("停止自动救援")), "日志说明硬顶");
 });
@@ -821,7 +835,7 @@ test("输出截断（max-tokens）→ 自动递「继续」（正文无前缀）
   apply(ctx, { dataDir: tempDir() })
   const emit = makeEmitter(hooks, agent)
   emit("turn/end", { turn: 10, reason: { kind: "max-tokens" } })
-  await sleep(20)
+  await flush()
   assert.equal(controller.prompts.length, 1, "递了一条续写")
   assert.equal(controller.prompts[0].sessionId, agent.id)
   assert.equal(controller.prompts[0].content[0].text, "继续", "正文只发配置那句（它会永久进上下文）")
@@ -836,10 +850,10 @@ test("连续截断 3 次后停止（防循环上限）", async () => {
   emit("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
   emit("turn/end", { turn: 2, reason: { kind: "max-tokens" } })
   emit("turn/end", { turn: 3, reason: { kind: "max-tokens" } })
-  await sleep(30)
+  await flush()
   assert.equal(controller.prompts.length, 3, "递满 3 条")
   emit("turn/end", { turn: 4, reason: { kind: "max-tokens" } })
-  await sleep(20)
+  await flush()
   assert.equal(controller.prompts.length, 3, "第 4 次被上限挡住")
   assert.ok(logs.some((l) => l.includes("停止续写")), "日志说明已达上限")
 })
@@ -851,11 +865,11 @@ test("正常完成清零计数：截断→续→完成→再截断重新计", as
   apply(ctx, { dataDir: tempDir() })
   const emit = makeEmitter(hooks, agent)
   emit("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
-  await sleep(20)
+  await flush()
   emit("turn/end", { turn: 2, reason: { kind: "completed" } })
-  await sleep(20)
+  await flush()
   emit("turn/end", { turn: 3, reason: { kind: "max-tokens" } })
-  await sleep(20)
+  await flush()
   assert.equal(controller.prompts.length, 2, "清零后重新计")
   assert.equal(controller.prompts[1].content[0].text, "继续", "第二段还是同一句指令")
 })
@@ -871,7 +885,7 @@ test("error / aborted / 无关事件不触发", async () => {
   emit("turn/end", { turn: 3, reason: { kind: "completed" } })
   emit("assistant/message", { turn: 4 })
   emit("model/selection", { provider: "a" })
-  await sleep(20)
+  await flush()
   assert.equal(controller.prompts.length, 0, "只有 max-tokens 才续写")
 })
 
@@ -883,11 +897,11 @@ test("递送失败不占额度，enabled=false 关掉不触发", async () => {
   apply(ctx, { dataDir: tempDir() })
   const emit = makeEmitter(hooks, agent)
   emit("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
-  await sleep(20)
+  await flush()
   assert.equal(controller.prompts.length, 0, "失败的递送不算")
   fail = false
   emit("turn/end", { turn: 2, reason: { kind: "max-tokens" } })
-  await sleep(20)
+  await flush()
   assert.equal(controller.prompts.length, 1, "额度没被失败占用，第二次递出")
   // enabled=false（覆盖层）
   const cfgFile = join(tempDir(), "config.json")
@@ -898,13 +912,22 @@ test("递送失败不占额度，enabled=false 关掉不触发", async () => {
   apply(ctx2, { dataDir: join(cfgFile, "..") })
   const emit2 = makeEmitter(hooks2, agent2)
   emit2("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
-  await sleep(20)
+  await flush()
   assert.equal(ctx2.get("sessionController").prompts.length, 0, "enabled=false 不触发")
 })
 
 test("不同会话的续写计数互不干扰；/status 带 autoContinue 状态", async () => {
   const controller = fakePromptController()
-  const { ctx, hooks } = fakeCtx({ services: { sessionController: controller } })
+  /* webServer 必须在 apply 之前就位：注册发生在 apply 里，事后塞进去是挂不上的
+     （以前这段用 `if (st)` 兜着，等于整段没跑——2026-12-09 复审抓的假绿）。 */
+  const routes = new Map()
+  const { ctx, hooks } = fakeCtx({
+    services: {
+      sessionController: controller,
+      connection: { requestRejection: () => null },
+      webServer: { register: (r) => (routes.set(r.path, r), () => {}) },
+    },
+  })
   const agentA = fakeAgent("session-a")
   const agentB = fakeAgent("session-b")
   apply(ctx, { dataDir: tempDir() })
@@ -912,22 +935,19 @@ test("不同会话的续写计数互不干扰；/status 带 autoContinue 状态"
   const emitB = makeEmitter(hooks, agentB)
   emitA("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
   emitB("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
-  await sleep(30)
+  await flush()
   assert.equal(controller.prompts.length, 2, "两个会话各自 1 次")
   assert.deepEqual(controller.prompts.map((p) => p.sessionId).sort(), ["session-a", "session-b"])
-  // /status 带 autoContinue 状态
-  const routes = new Map()
-  const wsCtx = { ...ctx, get: (key) => (key === "webServer" ? { register: (r) => routes.set(r.path, r) } : ctx.get(key)) }
-  // webServer 已在 apply 时注册（fakeCtx 的 webServer 未提供 → 那次没挂上），这里直接再挂一次数据接口验证形状
+
   const st = routes.get("/dsh-model-failover/status")
-  if (st) {
-    const fakeRes = { statusCode: 0, body: "", setHeader() {}, writeHead() {}, end(b) { this.body = b } }
-    await st.handler({ method: "GET" }, fakeRes)
-    const body = JSON.parse(fakeRes.body)
-    assert.equal(body.autoContinue.enabled, true)
-    assert.equal(body.autoContinue.maxContinues, 3)
-    assert.equal(body.autoContinue.promptText, "继续")
-  }
+  assert.ok(st, "/status 路由挂上了")
+  const fakeRes = { statusCode: 0, body: "", headersSent: false, writableEnded: false, writeHead() { this.headersSent = true }, end(b) { this.body = b; this.writableEnded = true } }
+  await st.handler({ method: "GET" }, fakeRes)
+  const body = JSON.parse(fakeRes.body)
+  assert.equal(body.autoContinue.enabled, true)
+  assert.equal(body.autoContinue.maxContinues, 3)
+  assert.equal(body.autoContinue.promptText, "继续")
+  assert.deepEqual(body.autoContinue.actives.map((a) => a.sessionId).sort(), ["session-a", "session-b"])
 })
 
 test("剥图投影可用性钉：image/offload 事件写入后消息块的 offloaded 标记被真实投影处理（防 helper 再丢）", async () => {
@@ -1014,7 +1034,6 @@ test("readJsonSafe：带 BOM 的 config.json 照常读出（PowerShell 5.1 就�
   const { ctx, hooks } = fakeCtx({ services: {} })
   apply(ctx, { dataDir: dir })
   // 不刷 warn、不隔离：BOM 是合法的可剥离前缀
-  assert.ok(!hooks.has("__never__"))
   const { readdirSync } = await import("node:fs")
   const baks = readdirSync(dir).filter((n) => n.includes(".bak"))
   assert.equal(baks.length, 0, "BOM 不该被当成损坏")
@@ -1028,10 +1047,10 @@ test("截断续写的 turn 级幂等：同一回合重复投递不双递", async
   const emit = makeEmitter(hooks, agent)
   emit("turn/end", { turn: 10, reason: { kind: "max-tokens" } })
   emit("turn/end", { turn: 10, reason: { kind: "max-tokens" } }) // 事件重放防护
-  await sleep(20)
+  await flush()
   assert.equal(controller.prompts.length, 1, "同回合重复投递幂等跳过")
   emit("turn/end", { turn: 11, reason: { kind: "max-tokens" } }) // 新回合正常再续
-  await sleep(20)
+  await flush()
   assert.equal(controller.prompts.length, 2, "新回合的截断照常续写")
 })
 
@@ -1043,10 +1062,10 @@ test("prompt 同步抛错不占额度（与异步 reject 同款退款）", async
   apply(ctx, { dataDir: tempDir() })
   const emit = makeEmitter(hooks, agent)
   emit("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
-  await sleep(20)
+  await flush()
   syncThrow = false
   emit("turn/end", { turn: 2, reason: { kind: "max-tokens" } })
-  await sleep(20)
+  await flush()
   assert.equal(controller.prompts.length, 1, "同步炸没占额度，第二次递出")
   assert.ok(true)
 })
@@ -1063,9 +1082,9 @@ test("子代理（subagent origin）会话的截断不自动续写（父代理�
   }
   const emit = makeEmitter(hooks, agent)
   emitSub("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
-  await sleep(20)
+  await flush()
   assert.equal(controller.prompts.length, 0, "子代理会话不递「继续」")
   emit("turn/end", { turn: 1, reason: { kind: "max-tokens" } })
-  await sleep(20)
+  await flush()
   assert.equal(controller.prompts.length, 1, "主会话照常续写")
 })
