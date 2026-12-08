@@ -19,11 +19,29 @@ import { apply, applyConfigPatch, configToJson, resolveConfig } from "../index.j
 const tempDir = () => mkdtempSync(join(tmpdir(), "mfo-test-"))
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** 造一个假 ctx：ctx.on 记录监听；调用方手动按洋葱顺序调用监听器。 */
+/** 造一个假 ctx：ctx.on 记录监听；调用方手动按洋葱顺序调用监听器。
+ *  默认带一个 sessionController（2026-12-09 审查要求）：宿主真正的切换通道是
+ *  `sessionController.selectModel`，`agent.model.select` 在真机上根本不存在——
+ *  以前夹具自己造了那条幽灵通道，把「空转几个月」的洞盖住了。 */
 function fakeCtx({ providers = [], models = {}, services = {} } = {}) {
   const hooks = new Map();
   const logs = [];
   const effects = [];
+  const controller = {
+    prompts: [],
+    selectModel(args) {
+      const agent = agentRegistry.get(args.sessionId);
+      if (agent) agent.selects.push({ provider: args.provider, model: args.model });
+      selections.push({ ...args });
+      return Promise.resolve({ selected: { provider: args.provider, model: args.model } });
+    },
+    prompt(args, signal) {
+      if (signal && typeof signal.throwIfAborted === "function") signal.throwIfAborted();
+      controller.prompts.push(args);
+      return Promise.resolve({ accepted: true });
+    }
+  };
+  const merged = { sessionController: controller, ...services };
   const ctx = {
     logger: {
       info: (...a) => logs.push(a.join(" ")),
@@ -33,7 +51,7 @@ function fakeCtx({ providers = [], models = {}, services = {} } = {}) {
       listProviders: () => providers.map((id) => ({ id })),
       listModels: async (provider) => (models[provider] ?? []).map((id) => ({ id }))
     },
-    get: (key) => services[key] ?? null,
+    get: (key) => merged[key] ?? null,
     effect(fn) {
       effects.push(fn);
       return fn();
@@ -43,18 +61,22 @@ function fakeCtx({ providers = [], models = {}, services = {} } = {}) {
       hooks.get(name).push(cb);
     }
   };
-  return { ctx, hooks, logs };
+  return { ctx, hooks, logs, controller, selections };
 }
 
-/** 带 select 记录器的假 agent：v0.3.2 里切换走 agent.model.select()。 */
+/** 假 agent：真机 Agent 只有 id + session，**没有** model / model.select。
+ *  `selects` 是给断言用的记录器，由 fakeCtx 里的 sessionController 填。 */
+const agentRegistry = new Map();
+const selections = [];
 function fakeAgent(id = "s1") {
-  const agent = { id, selects: [] };
-  agent.model = {
-    select(route) {
-      agent.selects.push({ ...route });
-    }
-  };
+  const agent = { id, session: { id }, selects: [] };
+  agentRegistry.set(id, agent);
   return agent;
+}
+/** 每个用例自己清一次，避免跨用例串味 */
+function resetAgents() {
+  agentRegistry.clear();
+  selections.length = 0;
 }
 
 const base = { provider: "a", model: "m1", temperature: 0.3 };
@@ -87,8 +109,10 @@ test("resolveConfig：默认值与非法值", () => {
   assert.equal(cfg2.maxSwitches, 8); // 负数视为没配，用默认
   assert.equal(cfg2.breakerMinutes, 5);
   assert.deepEqual(cfg2.chain, [{ provider: "q", model: "m" }]);
-  assert.ok(!cfg2.ignoreCodes.has("ABORTED"));
-  assert.ok(cfg2.ignoreCodes.has("X"));
+  /* 2026-12-09：默认保护只增不减——加自定义码不会把 ABORTED 一起丢掉（否则「按停止」
+   * 会被当成失败去切模型）。 */
+  assert.ok(cfg2.ignoreCodes.has("ABORTED"), "默认保护仍在");
+  assert.ok(cfg2.ignoreCodes.has("X"), "自定义码也在");
   assert.equal(cfg2.contentFallback, null); // 显式 null = 关闭内容兜底
 });
 
@@ -212,7 +236,7 @@ test("ignoreCodes 不切换；downstream 有决策时让位", async () => {
   assert.equal(agent.selects.length, 0);
 });
 
-test("maxSwitches 预算：本回合用尽不再切；新回合重置；内容审查兜底豁免预算", async () => {
+test("maxSwitches 预算：本回合用尽不再切；新回合重置；内容筛不在 step 内换源", async () => {
   const { ctx, hooks, logs } = fakeCtx({
     providers: ["a", "b", "c"],
     models: { a: ["m1"], b: ["m1"], c: ["m1"] }
@@ -239,20 +263,20 @@ test("maxSwitches 预算：本回合用尽不再切；新回合重置；内容�
   assert.equal(agent.selects.length, 1);
   assert.ok(logs.some((l) => l.includes("不再切换") && l.includes("上限 1")));
 
-  // 内容筛三段式（0.3.3）：剥图（无 sessions 跳过）→ 同模型换源（c/m1）→ 链尽才官方兜底
+  // 2026-12-09 架构：422 在 step 内只剥图（这里没有 sessions，剥不动）→ 交给 turn 级救援，
+  // 不在这一层换源（换了也不生效：retry 用的是本 step 开头快照的 selection.assembled）
   await fail(1, 3, "b", screening422());
-  assert.deepEqual(agent.selects[1], { provider: "c", model: "m1" }, "422 先切同模型的另一个源");
-  await fail(1, 4, "c", screening422());
-  assert.deepEqual(agent.selects[2], CONTENT_FALLBACK, "同模型备源也尽（熔断不赌）→ contentFallback 终点兜底");
+  assert.equal(agent.selects.length, 1, "step 内不换源");
+  assert.ok(logs.some((l) => l.includes("交给 turn 级救援")), "日志说明归属");
 
   // 新回合预算重置，普通失败又能切（b/c 都在熔断里 → 赌一把挑链首 b）
   await fail(2, 1, "c", { code: "SERVER", status: 500, message: "500" });
-  assert.equal(agent.selects.length, 4);
-  assert.deepEqual(agent.selects[3], { provider: "b", model: "m1" });
+  assert.equal(agent.selects.length, 2);
+  assert.deepEqual(agent.selects[1], { provider: "b", model: "m1" });
   assert.ok(logs.some((l) => l.includes("赌一把")));
 });
 
-test("内容审查 422：直接切官方兜底，不走链、不试同批中转", async () => {
+test("内容审查 422 在 step 内不换模型（换源归 turn 级），普通失败仍换", async () => {
   const { ctx, hooks, logs } = fakeCtx({
     providers: ["a", "b"],
     models: { a: ["m1"], b: ["z-ai/glm-5.3-flash"] }
@@ -265,28 +289,31 @@ test("内容审查 422：直接切官方兜底，不走链、不试同批中转"
   const req = hooks.get("agent/request")[0];
   const err = hooks.get("agent/request-error")[0];
   await req({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
-  await err(
+  const act = await err(
     { agent, turn: 1, step: 1, provider: "a", failure: screening422() },
     async () => undefined
   );
-  // 不选链上的 b（同批免费中转大概率同样拒绝），一步到官方
-  assert.deepEqual(agent.selects, [CONTENT_FALLBACK]);
-  assert.ok(logs.some((l) => l.includes("内容审查") && l.includes("官方兜底")));
+  assert.equal(act, undefined, "不返回 retry（没得剥就别白烧一次请求）");
+  assert.equal(agent.selects.length, 0, "step 内不换源");
+  assert.ok(logs.some((l) => l.includes("交给 turn 级救援")));
 });
 
-test("兜底路由与故障路由相同时不空转切换", async () => {
-  const { ctx, hooks, logs } = fakeCtx({ providers: ["a"], models: { a: ["m1"] } });
-  const agent = fakeAgent();
-  apply(ctx, { dataDir: tempDir(), contentFallback: { provider: "a", model: "m1" } });
-  const req = hooks.get("agent/request")[0];
-  const err = hooks.get("agent/request-error")[0];
-  await req({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
-  await err(
-    { agent, turn: 1, step: 1, provider: "a", failure: screening422() },
-    async () => undefined
-  );
-  assert.equal(agent.selects.length, 0);
-  assert.ok(logs.some((l) => l.includes("挑中的备选就是它自己")));
+test("兜底路由与故障路由相同时不空转切换（turn 级救援）", async () => {
+  const controller = fakeSessionController();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, logs } = fakeCtx({
+    providers: ["a"],
+    models: { a: ["m1"] },
+    services: { sessionController: controller, agents: fakeAgents(agent) }
+  });
+  apply(ctx, { dataDir: tempDir(), contentFallback: { provider: "a", model: "m1" }, imageOffload: { enabled: false } });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
+  const emit = makeEmitter(hooks, agent);
+  emit("turn/end", { turn: 1, reason: { kind: "error", error: screening422() } });
+  await sleep(20);
+  assert.equal(controller.selections.length, 0, "兜底就是自己 → 不写选择");
+  assert.equal(controller.prompts.length, 0, "没救成就不递继续");
+  assert.ok(logs.some((l) => l.includes("没有能切成功的候选")), "日志说明收敛原因");
 });
 
 test("上游换路由（用户手动换模型）放弃已选备选，从新路由重新出发", async () => {
@@ -528,44 +555,21 @@ test("isContentScreeningFailure：识别 pi-ai/422 审查文案，放过普通�
   assert.equal(isContentScreeningFailure({}), false);
 });
 
-test("流内 422（agent/error）：内容筛不冒泡 request-error，这里补接——切官方兜底且幂等", async () => {
-  const { ctx, hooks, logs } = fakeCtx({ providers: ["a"], models: { a: ["m1"] } });
-  const agent = fakeAgent();
-  apply(ctx, { dataDir: tempDir(), chain: [{ provider: "a", model: "m1" }] });
-  const req = hooks.get("agent/request")[0];
-  const onError = hooks.get("agent/error")[0];
-  assert.equal(typeof onError, "function", "agent/error 监听已注册");
-  // 会话开局跑在 a/m1
-  await req({ agent, turn: 3, step: 90 }, async () => ({ ...base }));
-  // 流内 422：NIM 内容安全筛拒绝（不经过 request-error）
-  onError({ agent, turn: 3, step: 90, error: screening422() });
-  assert.deepEqual(agent.selects, [CONTENT_FALLBACK], "流内 422 直接切官方兜底");
-  assert.ok(logs.some((l) => l.includes("流内错误不经过 agent/request-error")), "日志说明补接原因");
-  // 幂等：同一失败再来一遍（loop 可能重复上报），不重复写 selection
-  onError({ agent, turn: 3, step: 90, error: screening422() });
-  assert.equal(agent.selects.length, 1, "已切到兜底后不空转");
-  // 普通流内错误不触发内容兜底
-  onError({ agent, turn: 4, step: 1, error: { code: "SERVER", message: "500" } });
-  assert.equal(agent.selects.length, 1, "非 422 的流内错误不走内容兜底");
-});
-
-test("流内 422：拿不到 agent.model.select 时只告警不崩", async () => {
-  const { ctx, hooks, logs } = fakeCtx({ providers: ["a"], models: { a: ["m1"] } });
-  const agent = fakeAgent();
-  agent.model = null;
-  apply(ctx, { dataDir: tempDir() });
-  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
-  hooks.get("agent/error")[0]({ agent, turn: 1, step: 1, error: screening422() });
-  assert.ok(logs.some((l) => l.includes("拿不到 agent.model.select()")), "给出可操作告警");
-});
+/* ---------------- 内容筛（422）turn 级救援（2026-12-09，v0.5.0） ----------------
+ * 真机取证：step 内（agent/request-error 时机）写路由选择会被新版 agent-loop 的
+ * selection 守卫拒收，而 agent.model.select() 在宿主根本不存在（旧补丁一直空转）；
+ * 合法时机是 turn/end 落完、会话空闲之后 —— 用宿主公开的
+ * sessionController.selectModel() 切路由，再往会话递一条「继续」把回合接上。 */
 
 /** 假会话：快照事件 + append 记 image/offload 并回写 offloaded 标记（模拟官方投影）。 */
-function fakeSession(imagesPerMessage = 6, bytesEach = 200000) {
+function fakeSession(imagesPerMessage = 6, bytesEach = 200000, id = "s1") {
   const content = [];
   for (let i = 0; i < imagesPerMessage; i++) content.push({ type: "image", attachment: { id: `img-${i}`, bytes: bytesEach } });
   const events = [{ type: "user/message", seq: 0, data: { content } }];
   const appends = [];
   return {
+    id,
+    header: {},
     appends,
     snapshotEvents: () => events,
     deriveEventMessage: (ev) => ev.data,
@@ -582,44 +586,214 @@ function fakeSession(imagesPerMessage = 6, bytesEach = 200000) {
   };
 }
 
-test("流内 422 + 图片超限：先剥最旧的图保住模型，不切模型", async () => {
-  const session = fakeSession(6);
+/** 假 sessionController：selectModel + prompt 双记录器。 */
+function fakeSessionController({ withSelect = true } = {}) {
+  const prompts = [];
+  const selections = [];
+  const controller = {
+    prompts,
+    selections,
+    prompt(args) {
+      prompts.push(args);
+      return Promise.resolve({ ok: true });
+    }
+  };
+  if (withSelect) {
+    controller.selectModel = async (args) => {
+      selections.push({ ...args });
+      return { selected: { provider: args.provider, model: args.model } };
+    };
+  }
+  return controller;
+}
+
+/** 假 agent 注册表：只认一个 id（真机上 agents.get(sessionId) 就是这条通道）。 */
+const fakeAgents = (agent) => ({ get: (id) => (id === agent.id ? agent : null) });
+
+const routeOf = (s) => `${s.provider}/${s.model}`;
+
+test("turn 级 422 救援：同模型换源优先，切完自动递「继续」", async () => {
+  const controller = fakeSessionController();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, logs } = fakeCtx({
+    providers: ["a", "b"],
+    models: { a: ["m1"], b: ["m1"] },
+    services: { sessionController: controller, agents: fakeAgents(agent) }
+  });
+  apply(ctx, { dataDir: tempDir(), imageOffload: { enabled: false } });
+  const req = hooks.get("agent/request")[0];
+  await req({ agent, turn: 5, step: 1 }, async () => ({ provider: "a", model: "m1" }));
+  const emit = makeEmitter(hooks, agent);
+
+  emit("turn/end", { turn: 5, reason: { kind: "error", error: screening422() } });
+  await sleep(20);
+  assert.deepEqual(controller.selections.map(routeOf), ["b/m1"], "同模型的另一个源（换个 key 有活路）");
+  assert.equal(controller.selections[0].sessionId, "s1", "走会话级选择通道");
+  assert.equal(controller.prompts.length, 1, "切完递一条「继续」把回合接上");
+  assert.equal(controller.prompts[0].sessionId, "s1");
+  /* 正文只发配置那句（默认「继续」）：这条会永久写进账本，不能带救援前缀 */
+  assert.equal(controller.prompts[0].content[0].text, "继续", "续写指令走配置原文、无前缀");
+  assert.ok(logs.some((l) => l.includes("已把会话切到 b/m1")), "日志说明切换");
+  assert.ok(logs.some((l) => l.includes("同模型换源")), "日志说明走的是同模型换源档");
+});
+
+test("turn 级 422 救援：没有同模型备源 → contentFallback 终点兜底", async () => {
+  const controller = fakeSessionController();
+  const agent = fakeAgent("s1");
   const { ctx, hooks, logs } = fakeCtx({
     providers: ["a"],
     models: { a: ["m1"] },
-    services: { sessions: { get: (id) => (id === "s1" ? session : null) } }
+    services: { sessionController: controller, agents: fakeAgents(agent) }
   });
-  const agent = fakeAgent();
+  apply(ctx, { dataDir: tempDir(), imageOffload: { enabled: false } });
+  await hooks.get("agent/request")[0]({ agent, turn: 3, step: 90 }, async () => ({ ...base }));
+  const emit = makeEmitter(hooks, agent);
+
+  emit("turn/end", { turn: 3, reason: { kind: "error", error: screening422() } });
+  await sleep(20);
+  assert.deepEqual(controller.selections.map(routeOf), [routeOf(CONTENT_FALLBACK)]);
+  assert.equal(controller.prompts[0].content[0].text, "继续");
+  assert.ok(logs.some((l) => l.includes("内容审查兜底")), "日志说明落到了兜底档");
+});
+
+test("turn 级 422 救援：已经在兜底上还被筛 → 不空转（挑中自己就不切）", async () => {
+  const controller = fakeSessionController();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, logs } = fakeCtx({
+    providers: ["a"],
+    models: { a: ["m1"] },
+    services: { sessionController: controller, agents: fakeAgents(agent) }
+  });
+  apply(ctx, { dataDir: tempDir(), imageOffload: { enabled: false } });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
+  const emit = makeEmitter(hooks, agent);
+  emit("turn/end", { turn: 1, reason: { kind: "error", error: screening422() } });
+  await sleep(20);
+  assert.equal(controller.selections.length, 1);
+  // 兜底路由轮到自己被筛：from == contentFallback → 不再写 selection、不再递继续
+  emit("turn/end", { turn: 2, reason: { kind: "error", error: screening422() } });
+  await sleep(20);
+  assert.equal(controller.selections.length, 1, "不重复写选择");
+  assert.ok(logs.some((l) => l.includes("没有能切成功的候选")), "日志说明收敛");
+});
+
+test("turn 级 422 救援：图片超限时先剥最旧的图保住原模型，并递「继续」", async () => {
+  const session = fakeSession(6);
+  const controller = fakeSessionController();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, logs } = fakeCtx({
+    providers: ["a"],
+    models: { a: ["m1"] },
+    services: { sessions: { get: () => session }, sessionController: controller, agents: fakeAgents(agent) }
+  });
   apply(ctx, { dataDir: tempDir(), imageOffload: { maxImages: 4, maxBytes: 512 * 1024 } });
-  const req = hooks.get("agent/request")[0];
-  const onError = hooks.get("agent/error")[0];
-  await req({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
-  onError({ agent, turn: 1, step: 1, error: screening422() });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
+  const emit = makeEmitter(hooks, session);
+  emit("turn/end", { turn: 1, reason: { kind: "error", error: screening422() } });
+  await sleep(20);
   assert.equal(session.appends.length, 1, "写了一条 image/offload");
   assert.equal(session.appends[0].type, "image/offload");
   // 6 张 × 200KB = 1.2MB：剥到剩 2 张（0.4MB ≤ 512KB 且 2 ≤ 4）→ 剥最旧的 4 张
   assert.deepEqual(session.appends[0].data.targets, [{ seq: 0, imageIndexes: [0, 1, 2, 3] }], "张数与字节双预算：剥最旧的 4 张");
-  assert.equal(agent.selects.length, 0, "模型保住了，不切");
+  assert.equal(controller.selections.length, 0, "模型保住了，不切");
+  assert.equal(controller.prompts.length, 1, "剥完递「继续」在原模型上接着跑");
+  assert.equal(controller.prompts[0].content[0].text, "继续");
+  assert.ok(logs.some((l) => l.includes("在原模型上接着跑")), "日志说明保住原模型、只剥图");
   assert.ok(logs.some((l) => l.includes("剥掉最旧的 4 张")), "日志说明剥图");
 });
 
-test("剥到上限仍 422 → 退回切模型兜底", async () => {
+test("turn 级 422 救援：剥到上限仍被筛 → 退回换模型", async () => {
   const session = fakeSession(6);
+  const controller = fakeSessionController();
+  const agent = fakeAgent("s1");
   const { ctx, hooks } = fakeCtx({
     providers: ["a"],
     models: { a: ["m1"] },
-    services: { sessions: { get: () => session } }
+    services: { sessions: { get: () => session }, sessionController: controller, agents: fakeAgents(agent) }
   });
-  const agent = fakeAgent();
   apply(ctx, { dataDir: tempDir(), imageOffload: { maxImages: 4, maxBytes: 512 * 1024 } });
   const req = hooks.get("agent/request")[0];
-  const onError = hooks.get("agent/error")[0];
   await req({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
-  onError({ agent, turn: 1, step: 1, error: screening422() }); // 6→2（双预算），保住模型
+  const emit = makeEmitter(hooks, session);
+  emit("turn/end", { turn: 1, reason: { kind: "error", error: screening422() } }); // 6→2，保住模型
+  await sleep(20);
   await req({ agent, turn: 2, step: 1 }, async () => ({ ...base }));
-  onError({ agent, turn: 2, step: 1, error: screening422() }); // 2 张 0.4MB 已在预算内，没得剥 → 切模型
+  emit("turn/end", { turn: 2, reason: { kind: "error", error: screening422() } }); // 已在预算内，没得剥 → 切模型
+  await sleep(20);
   assert.equal(session.appends.length, 1, "只剥了一次（第二次已在上限内）");
-  assert.deepEqual(agent.selects, [CONTENT_FALLBACK], "第二次退到换模型");
+  assert.deepEqual(controller.selections.map(routeOf), [routeOf(CONTENT_FALLBACK)], "第二次退到换模型");
+  assert.equal(controller.prompts.length, 2, "两次都递了「继续」");
+});
+
+test("turn 级 422 救援：拿不到会话模型切换通道时只告警不崩", async () => {
+  const controller = fakeSessionController({ withSelect: false });
+  const agent = fakeAgent("s1");
+  agent.model = null;
+  const { ctx, hooks, logs } = fakeCtx({
+    providers: ["a"],
+    models: { a: ["m1"] },
+    services: { sessionController: controller, agents: fakeAgents(agent) }
+  });
+  apply(ctx, { dataDir: tempDir(), imageOffload: { enabled: false } });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
+  const emit = makeEmitter(hooks, agent);
+  emit("turn/end", { turn: 1, reason: { kind: "error", error: screening422() } });
+  await sleep(20);
+  assert.ok(logs.some((l) => l.includes("没能切到")), "给出可操作告警");
+  assert.ok(
+    logs.some((l) => l.includes("宿主没有")),
+    "告警要说清是「宿主没有这条通道」而不是「模型不可用」（两者排障方向不同）",
+  );
+  assert.equal(controller.prompts.length, 0, "没切成功就不递继续（避免原地重复 422）");
+});
+
+test("turn 级 422 救援：子代理会话与普通错误都不动", async () => {
+  const controller = fakeSessionController();
+  const agent = fakeAgent("sub-1");
+  const { ctx, hooks } = fakeCtx({
+    providers: ["a", "b"],
+    models: { a: ["m1"], b: ["m1"] },
+    services: { sessionController: controller, agents: fakeAgents(agent) }
+  });
+  apply(ctx, { dataDir: tempDir(), imageOffload: { enabled: false } });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
+  const sub = { id: "sub-1", header: { origin: "subagent" } };
+  const emitSub = makeEmitter(hooks, sub);
+  emitSub("turn/end", { turn: 1, reason: { kind: "error", error: screening422() } });
+  // 普通错误（非内容筛）也不该触发救援
+  const emitMain = makeEmitter(hooks, agent);
+  emitMain("turn/end", { turn: 1, reason: { kind: "error", error: { code: "SERVER", message: "500" } } });
+  await sleep(20);
+  assert.equal(controller.selections.length, 0, "子代理不换源");
+  assert.equal(controller.prompts.length, 0, "普通错误不递继续");
+});
+
+test("turn 级 422 救援：连续救援有硬顶，达上限后停手", async () => {
+  const controller = fakeSessionController();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, logs } = fakeCtx({
+    providers: ["a", "b", "c"],
+    models: { a: ["m1"], b: ["m1"], c: ["m1"] },
+    services: { sessionController: controller, agents: fakeAgents(agent) }
+  });
+  apply(ctx, { dataDir: tempDir(), imageOffload: { enabled: false }, maxSwitches: 1 }); // 硬顶 = 1 + 2 = 3
+  const req = hooks.get("agent/request")[0];
+  const emit = makeEmitter(hooks, agent);
+  await req({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
+  emit("turn/end", { turn: 1, reason: { kind: "error", error: screening422() } }); // → b/m1
+  await sleep(20);
+  await req({ agent, turn: 2, step: 1 }, async () => ({ ...base }));
+  emit("turn/end", { turn: 2, reason: { kind: "error", error: screening422() } }); // → c/m1
+  await sleep(20);
+  await req({ agent, turn: 3, step: 1 }, async () => ({ ...base }));
+  emit("turn/end", { turn: 3, reason: { kind: "error", error: screening422() } }); // → 兜底
+  await sleep(20);
+  assert.deepEqual(controller.selections.map(routeOf), ["b/m1", "c/m1", routeOf(CONTENT_FALLBACK)]);
+  await req({ agent, turn: 4, step: 1 }, async () => ({ ...base }));
+  emit("turn/end", { turn: 4, reason: { kind: "error", error: screening422() } }); // 第 4 次被硬顶挡住
+  await sleep(20);
+  assert.equal(controller.selections.length, 3, "达上限后不再切");
+  assert.ok(logs.some((l) => l.includes("停止自动救援")), "日志说明硬顶");
 });
 
 /* ---------------- 输出截断自动续写（2026-12-05 并入，v0.4.0） ---------------- */
@@ -640,7 +814,7 @@ function makeEmitter(hooks, session) {
   }
 }
 
-test("输出截断（max-tokens）→ 自动递「继续」，带计数前缀", async () => {
+test("输出截断（max-tokens）→ 自动递「继续」（正文无前缀）", async () => {
   const controller = fakePromptController()
   const { ctx, hooks } = fakeCtx({ services: { sessionController: controller } })
   const agent = fakeAgent()
@@ -650,7 +824,7 @@ test("输出截断（max-tokens）→ 自动递「继续」，带计数前缀", 
   await sleep(20)
   assert.equal(controller.prompts.length, 1, "递了一条续写")
   assert.equal(controller.prompts[0].sessionId, agent.id)
-  assert.match(controller.prompts[0].content[0].text, /^\[自动续写 1\/3\] 继续$/)
+  assert.equal(controller.prompts[0].content[0].text, "继续", "正文只发配置那句（它会永久进上下文）")
 })
 
 test("连续截断 3 次后停止（防循环上限）", async () => {
@@ -683,7 +857,7 @@ test("正常完成清零计数：截断→续→完成→再截断重新计", as
   emit("turn/end", { turn: 3, reason: { kind: "max-tokens" } })
   await sleep(20)
   assert.equal(controller.prompts.length, 2, "清零后重新计")
-  assert.match(controller.prompts[1].content[0].text, /^\[自动续写 1\/3\]/, "第二段又是 1/3")
+  assert.equal(controller.prompts[1].content[0].text, "继续", "第二段还是同一句指令")
 })
 
 test("error / aborted / 无关事件不触发", async () => {
@@ -817,8 +991,8 @@ test("ignoreCodes 清空 = 回落默认保护（不再存全不忽略）", () =>
   assert.deepEqual(r3.overrides.ignoreCodes, ["SERVER"], "非空照常存")
 })
 
-test("readJsonSafe：损坏的 config.json 隔离为 .bak（别让下次保存覆盖现场）", async () => {
-  const { mkdtempSync, writeFileSync, readdirSync, existsSync } = await import("node:fs")
+test("readJsonSafe：损坏的 config.json 复制一份 .bak、原件保留，且错误可见", async () => {
+  const { mkdtempSync, writeFileSync, readdirSync, existsSync, readFileSync } = await import("node:fs")
   const dir = mkdtempSync(join(tmpdir(), "ac-bak-"))
   const file = join(dir, "config.json")
   writeFileSync(file, "{这不是 JSON")
@@ -826,8 +1000,24 @@ test("readJsonSafe：损坏的 config.json 隔离为 .bak（别让下次保存�
   const { ctx, hooks } = fakeCtx({ services: {} })
   apply(ctx, { dataDir: dir })
   const baks = readdirSync(dir).filter((n) => n.startsWith("config.json") && n.includes(".bak"))
-  assert.equal(baks.length, 1, "损坏文件被隔离为 .bak")
-  assert.equal(existsSync(file), false, "原路径让位给默认值")
+  assert.equal(baks.length, 1, "损坏内容被复制成 .bak")
+  assert.equal(existsSync(file), true, "原件保留（隔离不能变成唯一副本）")
+  assert.equal(readFileSync(file, "utf8"), "{这不是 JSON", "原件内容原样")
+})
+
+test("readJsonSafe：带 BOM 的 config.json 照常读出（PowerShell 5.1 就写 BOM）", async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs")
+  const dir = mkdtempSync(join(tmpdir(), "ac-bom-"))
+  const file = join(dir, "config.json")
+  writeFileSync(file, "\uFEFF" + JSON.stringify({ autoContinue: { promptText: "继续" } }), "utf8")
+  const { apply } = await import("../index.js")
+  const { ctx, hooks } = fakeCtx({ services: {} })
+  apply(ctx, { dataDir: dir })
+  // 不刷 warn、不隔离：BOM 是合法的可剥离前缀
+  assert.ok(!hooks.has("__never__"))
+  const { readdirSync } = await import("node:fs")
+  const baks = readdirSync(dir).filter((n) => n.includes(".bak"))
+  assert.equal(baks.length, 0, "BOM 不该被当成损坏")
 })
 
 test("截断续写的 turn 级幂等：同一回合重复投递不双递", async () => {

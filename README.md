@@ -8,29 +8,46 @@
 
 所以实际时间线是：
 
-1. 请求失败（比如 429）→ llm-retry 同模型退避重试（最多 8 次，间隔 2s→60s）；
-2. 还是不行 → 本插件接管：记熔断 → 挑备选 → `agent.model.select()` 把会话的持久选择切过去（写一条 model/selection，自带 [model changed] 提示）→ 当前回合按原错误结束；
-3. **对内容筛（422）**：select 之后返回 `{kind:"retry"}`——loop 重入 `agent/request` 时 installModelSelection 把最新持久选择重放进请求，**本回合就跑在新路由上，无需手动重发**；
-4. 备选也不行 → 继续按链切换（内容筛路径受硬顶约束），直到链尽落 `contentFallback`（默认官方 deepseek-account/deepseek-flash）。
+1. 请求失败（比如 429）→ llm-retry 同模型退避重试（宿主默认最多 5 次，间隔 500ms→10s 指数退避，10% 抖动；provider 带 `providerRetryAfterMs` 时优先）；
+2. 还是不行 → 本插件接管：记熔断 → 挑备选 → `sessionController.selectModel()` 把会话的持久选择切过去（宿主公开 API：校验模型 → 写一条 model/selection → 装进下一条请求的 prompt 装配，自带 [model changed] 提示）→ 当前回合按原错误结束，重发即跑在新路由上；
+3. **对内容筛（422）**：step 内只做「剥旧图 + 同模型重发一次」；换源在 step 内**不可能生效**（见下节），统一交给 turn 级救援；
+4. 备选也不行 → 继续按链切换，直到链尽落 `contentFallback`（默认官方 deepseek-account/deepseek-flash）。
 
-## 内容筛救援三段式（0.4.0，重点）
+## 内容筛救援（0.5.0 起在 turn 级，重点）
 
-NVIDIA NIM 等上游的 content safety screening（`422: input rejected by content safety screening`，code `PI_AI_ERROR`）是**流内终局错误**——宿主把它送进 `agent/request-error` waterfall（dsh-agent-loop:1152），本插件在这里做三段式救援：
+NVIDIA NIM 等上游的 content safety screening（`422: input rejected by content safety screening`，code `PI_AI_ERROR`）是**流内终局错误**：pi-ai 把 HTTP 422 转成 finish chunk，宿主送进 `agent/request-error` waterfall（dsh-agent-loop:1152），最终以 `turn/end reason.kind === "error"` 收尾。
 
-1. **剥旧图 + 同模型自动重试**：图多被筛是主因（实测 5 张小图 200 / 14 张 422，2MB 纯文本 200）。按 `imageOffload.maxImages`（默认 4 张）+ `maxBytes`（默认 512KB）**双预算**从最旧的图开始剥（`image/offload` 事件协议，账本一字不动，请求里换占位文字），剥完返回 `{kind:"retry"}` 同模型重发——用户无感。每回合只自动重试一次（防循环），retry 前摘掉本端点的熔断（剥图解决了，端点没坏）。
-2. **重试仍 422 → 同模型换源**：`pickCandidate({sameModelOnly:true})` 只挑「同一个模型、别的 provider」的候选（chain 里同模型的 + autoChain 目录里同模型的），select + retry，本回合跑在新源上。熔断中的源不赌。
+**为什么换源必须挪到 turn 级**（真机全链路取证 + 宿主源码复核）：
+
+- step 内的重试（`{kind:"retry"}`）会重跑 `prepareRequest`，而 `agent/request` 瀑布里 `installModelSelection` 用的是**本 step 开头** `system-prompt/assemble` 时快照的 `selection.assembled`（dsh-agent:167-191）。此刻改 `selection.current` 只影响下一个 step —— 重发仍打在老路由上，白烧一次请求；
+- 历史实现调 `agent.model.select()`：宿主**根本没有这个属性**（真正的切换是 `sessionController.selectModel → selectForNextRequest → append model/selection`）。所以那段代码一直是空转，真机上几十次 422 一次切换都没落下；
+- 合法时机是 `turn/end` 落完、agent 空闲之后：`sessionController.selectModel({sessionId, provider, model})` 切路由，再 `sessionController.prompt(request, signal)` 递一条「继续」把回合接上。用户看到的不是「本轮运行失败」，而是模型自己换了个源接着跑。
+
+**step 内唯一还做的事**：剥旧图 + 同模型重发一次（不改路由，所以合法且有效——重发会重新 `buildRequest`，占位文本生效）。
+
+三段式（每档做完都自动递「继续」）：
+
+1. **剥旧图（保住原模型）**：图多被筛是主因（实测 5 张小图 200 / 14 张 422，2MB 纯文本 200）。按 `imageOffload.maxImages`（默认 4 张）+ `maxBytes`（默认 512KB）**双预算**从最旧的图开始剥（`image/offload` 事件协议，账本一字不动，请求里换占位文字），剥完在原模型上接着跑；剥图解决了就摘掉本端点的熔断（端点没坏）。逐 target 提交，某张脏了只跳过那张，不会整批失效。
+2. **同模型换源**：`pickCandidate({sameModelOnly:true})` 只挑「同一个模型、别的 provider」的候选（chain 里同模型的 + autoChain 目录里同模型的），筛按端点，换个 key 有活路。熔断中的源不赌。宿主拒收某个候选（模型下架/不支持）会**继续试下一个**，不会白瞎这一回合。
 3. **同模型备源也尽 → contentFallback 终点兜底**（默认 deepseek-account/deepseek-flash）。
 
-硬顶：内容筛救援的切换次数上限是 `maxSwitches + 6`，全部候选 + 兜底都被筛的极端回合在这里收敛，不会无限循环。
+收敛保护：
 
-**剥图投影**：`image/offload` 事件需要有人注册投影（`registerMessageProjection`）才会被消费——官方 compaction-image-offload 插件在本 profile 未加载，所以本插件**自带同款投影**（apply 时注册），剥图自洽，不依赖官方插件状态。
+- 会话级 `tried` 记住救援链上试过的路由，不会切回刚失败的那条；
+- 连续救援次数硬顶 `maxSwitches + 2`；`maxSwitches: 0`（不切换）时救援一次都不做；`aborted`/`max-tokens`/`completed` 都会让救援链收敛，不会几小时后还在继承旧计数；
+- 同一 (会话, 回合) 只救一次：`turn/end` 重放/双投递不会双开；
+- **子代理会话（`session.header.origin === "subagent"`）不续跑**：父代理在子代理 turn 结束时已拿到结果继续往下走，替子会话递「继续」是错位动作；
+- 设置页状态卡会显示「内容筛救援」这条链的当前状态（第几次、切到哪、为什么停手）。
+
+**剥图投影**：`image/offload` 事件需要有人注册投影（`registerMessageProjection`）才会被消费——官方 compaction-image-offload 插件在本 profile 未加载，所以本插件**自带同款投影**（apply 时注册），剥图自洽，不依赖官方插件状态。投影照官方实现补齐了校验（只许 targets、seq 必须是当前 surface 节点、索引严格递增）并冻结派生消息。
 
 ## 输出截断自动续写（0.4.0 并入）
 
-模型输出撞到 maxTokens 上限时，`turn/end` 的 `reason.kind === "max-tokens"`，GUI 提示「发送"继续"可让模型接着输出」。本插件自动往该会话递一条 `[自动续写 N/3] 继续`（`sessionController.prompt`，与输入框同一条路），模型接着上次的输出继续，上下文无损。
+模型输出撞到 maxTokens 上限时，`turn/end` 的 `reason.kind === "max-tokens"`，GUI 提示「发送"继续"可让模型接着输出」。本插件自动往该会话递一条 `继续`（`sessionController.prompt`，与输入框同一条路），模型接着上次的输出继续，上下文无损。
 
+- **正文只有配置里那句（默认「继续」）**，不加 `[自动续写 1/3]` 之类的内部前缀：这条消息是永久写进账本的 user 消息，前缀会一直污染上下文。计数、档位、原因都只进插件日志与状态卡。
 - **防循环**：同一会话连续自动续写上限 `autoContinue.maxContinues`（默认 3），正常完成即清零，递送失败不占额度；同一回合的重复投递幂等跳过。
-- `error` / `aborted` 结束的回合不触发。
+- `error` / `aborted` 结束的回合不触发续写。
 
 ## 候选怎么选
 
@@ -42,38 +59,48 @@ NVIDIA NIM 等上游的 content safety screening（`422: input rejected by conte
 | 键 | 默认 | 意思 |
 | --- | --- | --- |
 | `enabled` | `true` | 总开关 |
-| `chain` | `[]` | 显式备选链，如 `[{provider: nvmine, model: z-ai/glm-5.3-flash}]`；同模型条目优先于跨模型 |
+| `chain` | `[]` | 显式备选链，按顺序、重复条目自动去重；写法 `- { provider: nvmine, model: "z-ai/glm-5.3-flash" }` |
 | `autoChain` | `true` | 自动「同模型换源」 |
-| `maxSwitches` | `8` | 每回合最多切换几次（换回合就重置）；内容筛救援另有 maxSwitches+6 的硬顶 |
+| `maxSwitches` | `8` | 每回合最多切换几次（换回合重置）；内容筛救援的硬顶 = `maxSwitches + 2`，`0` = 内容筛也不切换 |
 | `breakerMinutes` | `5` | 切失败的模型歇多少分钟再考虑（跨回合熔断）；`0` = 不歇 |
-| `imageOffload` | `{enabled:true, maxImages:4, maxBytes:524288}` | 内容筛救援的剥图预算：保留张数与总字节（KB 配置按字节计算）双上限 |
+| `imageOffload` | `{enabled:true, maxImages:4, maxBytes:524288}` | 内容筛救援的剥图预算：保留张数与总字节（设置页按 KB 填，落盘字节，1KB = 1024B）双上限 |
+| `contentRescue` | `{enabled:true}` | 内容筛（422）自动救援总闸：关掉后不剥图、不换源、不代发「继续」 |
 | `autoContinue` | `{enabled:true, maxContinues:3, promptText:"继续"}` | 输出截断自动续写（见上） |
 | `contentFallback` | `{provider:"deepseek-account", model:"deepseek-flash"}` | 内容筛救援的终点兜底路由；显式 `null` = 关闭兜底 |
 | `excludeProviders` | `[]` | 不参与切换的 provider（比如不想动 deepseek-account） |
-| `ignoreCodes` | 见下 | 永不切换的失败码；**设置页清空 = 回落默认保护**（默认：ABORTED、CONTEXT_WINDOW_EXCEEDED、INVALID_REQUEST、IMAGE_OFFLOAD_REQUIRED） |
+| `ignoreCodes` | 见下 | 额外「永不切换」的失败码，**只增不减**：默认保护（ABORTED、CONTEXT_WINDOW_EXCEEDED、INVALID_REQUEST、IMAGE_OFFLOAD_REQUIRED）永远在，这里填的是追加项 |
+
+> `cooldownMinutes`（0.3.x 遗留）：现在宿主里会话的持久选择只能由 `selectModel` 或你手动改，没有「回合内冷却」这回事，这个键**不再影响任何行为**，设置页也已下架；留着只为兼容老覆盖层。
 
 ## 设置界面
 
-设置 → 「模型故障转移」一节（客户端插件，往 `settings.section` 挂卡片）。备选模型是**勾选式**（按勾选顺序生效——先勾的先试）；配置区有全部功能开关：换源上限、熔断时长、**内容筛剥图（开关 + 张数/字节预算）**、**输出截断自动续写（开关 + 连写上限 + 续写指令）**。运行状态卡里能看到「最近一次切换」「走着的会话」「熔断中的候选」「插件日志尾部」。改的是插件数据目录里的 `config.json` **覆盖层**（优先于 cordis.patch.yml 的 config，不碰 profile 文件），保存即生效（2 秒内缓存刷新），不用重启。删掉覆盖层文件就完全回到 patch 配置。
+设置 → 「模型故障转移」一节（客户端插件，往 `settings.section` 挂卡片）。备选模型是**勾选式**（勾上会显示序号 = 故障转移顺序，先勾的先试）；配置区有全部功能开关：换源上限、熔断时长、**内容筛自动救援**、**剥图预算（张数/字节）**、**输出截断自动续写（开关 + 连写上限 + 续写指令）**。
+
+- 运行状态卡：累计切换、熔断中、**内容筛救援链状态（第几次 / 切到哪 / 为什么停手）**、设置页覆盖项、插件日志尾部。
+- 「保存」写进数据目录的 `config.json` **覆盖层**（优先于 `cordis.patch.yml` 的 config，不碰 profile 文件），立刻生效、不用重启；「还原」只是丢掉未保存的编辑；「全部回落默认」清空覆盖层。
+- 数字项留空/乱填会当场报错并**一个键都不发**（早先 `Number(x) || 0` 会把空输入框变成 0，等于静默关掉那项功能）。
+- 覆盖层文件损坏/带 BOM 时：BOM 会被剥掉照读；真损坏会复制一份 `.bak`（原件保留）、继续用上一次成功的配置，并在状态卡红字提示。**注意**：设置页覆盖层里的值一旦保存就固定，之后改 `cordis.patch.yml` 不再影响它们——想回到补丁值请点「全部回落默认」。
 
 ## 行为细节
 
 - **熔断**：切失败的模型记一笔「歇 `breakerMinutes` 分钟」，往后的回合挑候选直接跳过歇着的——一个端点整体宕掉时，第一个回合把链上它的几条试完记满，之后的回合就直奔活着的备选。全都歇着时赌一把挑链首（端点可能自己好了）；provider 报 `providerRetryAfterMs`（429 常带）就按它扩延，封顶半小时。**内容筛救援不赌**（连续 422 的回合直接落兜底，别再撞）。
-- **跨回合状态**：熔断/候选状态在内存里，宿主重启即清空（README 声明过）。会话的持久选择只能由 `agent.model.select()` 或你手动改。
+- **跨回合状态**：熔断/候选状态在内存里，宿主重启即清空。会话的持久选择由本插件走 `sessionController.selectModel()` 写，或者你手动改。
+- **全局默认模型不被救援改掉**：宿主 `selectModel` 会顺手把「新建会话的默认模型」也存下来，本插件切完会把它改回原值——一次 422 救援不该永久改你的默认模型。
 - **手动换模型优先**：你在模型选择里手动换了模型 → 插件立刻放弃进行中的故障转移，从新路由重新出发，不跟你的选择打架。
-- **流内 422 的落点**：422 是流内终局错误（pi-ai 把 HTTP 422 转成 finish chunk），宿主送进 `agent/request-error` waterfall（dsh-agent-loop:1152）——`{kind:"retry"}` 是唯一合法的回合内重试通道（不改路由就不违反 selection 守卫）。
+- **流内 422 的落点**：422 是流内终局错误（pi-ai 把 HTTP 422 转成 finish chunk），宿主送进 `agent/request-error` waterfall（dsh-agent-loop:1152），最终以 `turn/end reason.kind === "error"` 收尾。`{kind:"retry"}` 是唯一合法的回合内重试通道（不改路由才合法）；换源 + 续跑在 turn 级（会话空闲，选择可以写）。
 - 换模型这件事在会话日志里可见（宿主本来就会记 `request/header` 与 `model/selection`），插件自己的日志带 `[model-failover]` 前缀（设置页状态卡可看）。
 
 ## 已知边界
 
 - 「换 provider 重试」要求备选 provider 的 key 有效、模型目录能列出来；目录列不出来的 provider 不参与 autoChain（显式 chain 不受此限，但打了也会失败再升级）。
-- 422 的 failure 只有 `{message, code:"PI_AI_ERROR"}`（没有 status、没有 offloadImages 字段）——剥图数量由本插件按预算自算，不依赖上游提示。
+- 422 的 failure 可能只有 `{message, code:"PI_AI_ERROR"}`（没有 status）——识别同时看 `status === 422`、消息里的 422/`content safety`/`screening`，措辞变了也不会漏。
 - `reasoningEffort` 等 select 不带的控件：宿主在重放 selection 时会沿用会话当前值。
-- 熔断/连续续写计数在内存里，宿主重启即清空。
+- 熔断/连续续写/救援链计数在内存里，宿主重启即清空。
+- 子代理会话只换源、不代发「继续」（父代理已消费子代理的结果，续写会错位）。
 
 ## 验证
 
-- 单测：`node --test test/`（27 条：三段式救援、剥图双预算、投影可用性钉、截断续写防循环、跨回合熔断、retryAfter 封顶、/models 目录、设置页补丁校验）。
+- 单测：`node --test test/`（56 条，三个文件：`failover.test.mjs` 主流程 + `gap.test.mjs` 补洞/回归钉 + `client.test.mjs` 设置页渲染冒烟）。
 - 真机：把某个会话的模型切到一个必失败的 provider/model，发一句话，看日志出现「切到 …」且回复正常；设置页改配置看状态卡变化。
 
 ## 卸载

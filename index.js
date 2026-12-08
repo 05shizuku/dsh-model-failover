@@ -47,12 +47,23 @@
 
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
-import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from "node:fs";
+import {
+  readFileSync,
+  writeFileSync,
+  renameSync,
+  mkdirSync,
+  existsSync,
+  copyFileSync,
+  openSync,
+  closeSync,
+  fsyncSync,
+  unlinkSync
+} from "node:fs";
 
 export const name = "dsh-model-failover";
-export const inject = ["llm", "webServer", "connection", "sessions", "sessionController"];
+export const inject = ["llm", "webServer", "connection", "sessions", "sessionController", "agents"];
 
-const VERSION = "0.4.0"; /* v0.3.2: 补齐 client.js/locale/icon.svg/test 包资产（此前缺失导致 client-modules 组合失败、宿主启动被拖垮） */
+const VERSION = "0.6.0"; /* v0.3.2: 补齐 client.js/locale/icon.svg/test 包资产（此前缺失导致 client-modules 组合失败、宿主启动被拖垮） */
 
 /** 永不切换的失败码：这些失败换模型救不了，或者不该由我们替用户做主。 */
 const DEFAULT_IGNORE_CODES = Object.freeze([
@@ -95,6 +106,11 @@ export function isContentScreeningFailure(failure) {
   const msg = String(failure?.message ?? "");
   const code = String(failure?.code ?? "");
   if (code === "PI_AI_ERROR" && /content.?safety|screening/i.test(msg)) return true;
+  /* 2026-12-09 放宽：HTTP 422 在语义上就是「请求内容不被接受」，NIM 各家换了文案
+   * （中文/纯 JSON/带 request id）时不能因为措辞变了就放弃救援。status 由 pi-ai 的
+   * 失败对象带出来，比猜文案可靠。 */
+  if (Number(failure?.status) === 422) return true;
+  if (/\b(?:status(?:Code)?|HTTP)\D{0,4}422\b/i.test(msg)) return true;
   return /^\s*422\b/.test(msg) || /\b422\b[\s\S]{0,20}(?:rejected|safety|screening)/i.test(msg);
 }
 function routeLabel(r) {
@@ -177,19 +193,41 @@ function offloadOldestImagesToLimit(session, maxImages, maxBytes) {
   }
   if (removed <= 0) return 0;
   const targets = [...bySeq].map(([seq, imageIndexes]) => ({ seq, imageIndexes }));
-  session.append("image/offload", { targets });
-  return removed;
+  /* 逐 target 提交（2026-12-09 审查修）：一次提交全部 target 时，只要其中一张是脏的
+   * （已被别处剥过 / 索引不存在），投影会在 append 里 throw，把整批都带没——剥图整档
+   * 静默降级成 0 张。逐条试、脏的跳过、能剥的照样剥。 */
+  let removedOk = 0;
+  for (const target of targets) {
+    try {
+      session.append("image/offload", { targets: [target] });
+      removedOk += target.imageIndexes.length;
+    } catch (err) {
+      try {
+        ctxLoggerWarn(`跳过 seq ${target.seq} 的剥图：${err?.message ?? err}`);
+      } catch { /* ignore */ }
+    }
+  }
+  return removedOk;
+}
+
+/** 模块级 warn（offload 在 apply 闭包外，拿不到那里的 warn） */
+function ctxLoggerWarn(line) {
+  console.warn(`[model-failover] ${line}`);
 }
 
 /**
- * 按 agentId 拿会话并剥图（request-error 与 agent/error 两处共用）。
- * @param ctx 宿主上下文（apply 闭包里的那个，能 get("sessions")）
+ * 按 agentId 拿会话并剥图（request-error 与 turn 级救援两处共用）。
+ *
+ * 2026-12-09 修（子代理审查抓的）：只按 `agent?.id` 找会话是脆的——turn 级救援手上
+ * 只有 `session`，`agents.get(sessionId)` 可能拿不到 live agent（冷会话/已换出），
+ * 那时这里会静默返回 0，剥图整档被跳过。现在优先用调用方给的 sessionId，再退 agent.id。
+ *
  * @returns 实际剥掉的张数（0 = 没拿到会话 / 没得剥）
  */
-function tryOffloadImagesForAgent(ctx, agent, imageOffload) {
+function tryOffloadImagesForAgent(ctx, agent, imageOffload, sessionId) {
   const sessions = ctx?.get?.("sessions") ?? null;
-  const session =
-    sessions && typeof sessions.get === "function" ? sessions.get(agent?.id ?? "") : null;
+  const id = String(sessionId ?? agent?.id ?? "");
+  const session = sessions && typeof sessions.get === "function" && id ? sessions.get(id) : null;
   if (!session) return 0;
   return offloadOldestImagesToLimit(session, imageOffload.maxImages, imageOffload.maxBytes);
 }
@@ -208,14 +246,15 @@ function asRoute(v) {
 const DEFAULT_CONTENT_FALLBACK = Object.freeze({ provider: "deepseek-account", model: "deepseek-flash" });
 
 export function resolveConfig(raw = {}) {
-  const chain = asArray(raw.chain)
-    .map((e) =>
-      e && typeof e === "object" && typeof e.provider === "string" && e.provider &&
-      typeof e.model === "string" && e.model
-        ? { provider: e.provider, model: e.model }
-        : null
-    )
-    .filter(Boolean);
+  const chain = [];
+  const seenChain = new Set(); // 手写补丁/覆盖层里的重复条目按首次出现去重
+  for (const e of asArray(raw.chain)) {
+    if (!(e && typeof e === "object" && typeof e.provider === "string" && e.provider && typeof e.model === "string" && e.model)) continue;
+    const key = `${e.provider}\u0000${e.model}`;
+    if (seenChain.has(key)) continue;
+    seenChain.add(key);
+    chain.push({ provider: e.provider, model: e.model });
+  }
   return {
     enabled: asBool(raw.enabled, true),
     autoChain: asBool(raw.autoChain, true),
@@ -236,6 +275,11 @@ export function resolveConfig(raw = {}) {
     /* 2026-12-05 并入：输出截断自动续写。turn/end reason 为 max-tokens（回答被输出
      * token 上限截断）时自动往该会话递一条「继续」，替用户省掉手动发送；带连写
      * 上限防循环，正常完成清零。 */
+    /* 2026-12-09：内容筛（422）自动救援总开关。它会替用户在会话里替你发一条
+     * 「继续」把回合接上——有人不喜欢插件代发消息，给一个总闸。 */
+    contentRescue: {
+      enabled: asBool(raw.contentRescue?.enabled, true)
+    },
     autoContinue: {
       enabled: asBool(raw.autoContinue?.enabled, true),
       maxContinues: asCount(raw.autoContinue?.maxContinues, 3),
@@ -244,10 +288,10 @@ export function resolveConfig(raw = {}) {
     chain,
     excludeProviders: new Set(asArray(raw.excludeProviders).filter((p) => typeof p === "string" && p)),
     ignoreCodes: new Set(
-      /* 持久化里已存过空数组的旧配置也回落默认保护（2026-12-05 复审建议）：空 = 全不忽略太危险 */
-      Array.isArray(raw.ignoreCodes) && raw.ignoreCodes.length > 0
-        ? raw.ignoreCodes.filter((c) => typeof c === "string")
-        : DEFAULT_IGNORE_CODES
+      /* 默认保护（主动中止/上下文超限/请求本身坏）**永远在**：以前这里是「全量替换」，
+       * 用户加一条码就把 ABORTED 一起丢了，于是「你按了停止」也会被当成失败去切模型
+       * （2026-12-09 审查抓的）。现在只增不减：默认 ∪ 自定义。 */
+      [...DEFAULT_IGNORE_CODES, ...asArray(raw.ignoreCodes).filter((c) => typeof c === "string").map((c) => c.toUpperCase())]
     )
   };
 }
@@ -262,6 +306,7 @@ export function configToJson(cfg) {
     breakerMinutes: cfg.breakerMinutes,
     contentFallback: cfg.contentFallback ? { ...cfg.contentFallback } : null,
     imageOffload: { ...cfg.imageOffload },
+    contentRescue: { ...cfg.contentRescue },
     autoContinue: { ...cfg.autoContinue },
     chain: cfg.chain.map((c) => ({ ...c })),
     excludeProviders: [...cfg.excludeProviders],
@@ -269,26 +314,91 @@ export function configToJson(cfg) {
   };
 }
 
+/* 读 JSON 配置。
+ * 2026-12-09 修（子代理审查抓的）：① `readFileSync(...,'utf8')` 会保留 BOM，而
+ * `JSON.parse('\uFEFF{...}')` 直接抛——PowerShell 5.1 的 `Set-Content -Encoding UTF8`
+ * 就写 BOM，正好复现过「继续」被写成 GBK 的那类事故；② 原实现在任何解析失败时
+ * 把用户文件 rename 成 .bak，等于让整份覆盖层静默消失（下次保存再按空值重写，
+ * 原值就只剩一个手工恢复的备份）。现在：剥 BOM 先试；真损坏才**复制**一份备份
+ * （不搬走原件），并把错误留给调用方显示。 */
+/** 同一次损坏只备份一次（按文件记；读成功即重置）。 */
+const backedUp = new Set();
+
 function readJsonSafe(file, dflt) {
+  let text;
   try {
-    return JSON.parse(readFileSync(file, "utf8"));
+    text = readFileSync(file, "utf8");
   } catch (err) {
-    /* 文件存在但解析失败 ≠ 不存在：留一份 .bad 隔离现场（别让下次保存把损坏覆盖掉），
-     * 恢复路径靠它。ENOENT（还没写过）是正常首跑，静默。 */
-    if (err?.code !== "ENOENT" && existsSync(file)) {
+    if (err?.code === "ENOENT") return dflt; // 还没写过：正常首跑
+    throw err;
+  }
+  const clean = text.replace(/^\uFEFF/, "").trim();
+  if (clean === "") return dflt;
+  try {
+    const parsed = JSON.parse(clean);
+    backedUp.delete(file); // 读成功一次就重置：以后真损坏了还能再留一份新的现场
+    return parsed;
+  } catch (err) {
+    /* 同一次损坏只留一份备份（getCfg 一回合可能读多次，别刷出一堆 .bak） */
+    if (!backedUp.has(file)) {
+      backedUp.add(file);
       try {
-        renameSync(file, `${file}.bad-${Date.now()}.bak`);
-        console.warn(`[model-failover] ${file} 解析失败，已隔离为 .bak：${err?.message ?? err}`);
-      } catch { /* 隔离不了就静默回落默认 */ }
+        copyFileSync(file, `${file}.bad-${Date.now()}.bak`);
+      } catch {
+        /* 备份不了也别拦着主流程 */
+      }
     }
-    return dflt;
+    const wrapped = new Error(`${file} 不是合法 JSON（已复制一份 .bak）：${err?.message ?? err}`);
+    wrapped.code = "CONFIG_PARSE_FAILED";
+    throw wrapped;
   }
 }
+/** 原子写：唯一临时名 + fsync + rename 失败退避重试（Windows 上 OneDrive/AV 会短暂占用目标）。 */
 function atomicWriteJson(file, obj) {
   mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
-  writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", "utf8");
-  renameSync(tmp, file);
+  const body = JSON.stringify(obj, null, 2) + "\n";
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  let fd;
+  try {
+    fd = openSync(tmp, "w");
+    writeFileSync(fd, body, "utf8");
+    try {
+      fsyncSync(fd);
+    } catch {
+      /* 某些文件系统不支持 fsync，忽略 */
+    }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameSync(tmp, file);
+      return;
+    } catch (err) {
+      if (attempt >= 4) {
+        /* 最后兜底：直接覆盖写（弱原子，但好过让用户保存失败） */
+        try {
+          writeFileSync(file, body, "utf8");
+          try { unlinkSync(tmp); } catch { /* ignore */ }
+          return;
+        } catch {
+          try { unlinkSync(tmp); } catch { /* ignore */ }
+          throw err;
+        }
+      }
+      const wait = 30 * (attempt + 1);
+      const until = Date.now() + wait;
+      while (Date.now() < until) {
+        /* 同步短退避：这个函数在 HTTP handler 里同步调用，不能 await */
+      }
+    }
+  }
 }
 function resolveDshHome() {
   const raw = String(process.env.DSH_HOME ?? "").trim();
@@ -297,7 +407,7 @@ function resolveDshHome() {
 
 /** 覆盖层允许出现的键（dataDir 只能写在补丁/环境里，不许从设置页改）。 */
 const OVERRIDE_KEYS = new Set([
-  "enabled", "autoChain", "maxSwitches", "cooldownMinutes", "breakerMinutes", "contentFallback", "imageOffload", "autoContinue", "chain", "excludeProviders", "ignoreCodes"
+  "enabled", "autoChain", "maxSwitches", "cooldownMinutes", "breakerMinutes", "contentFallback", "imageOffload", "contentRescue", "autoContinue", "chain", "excludeProviders", "ignoreCodes"
 ]);
 
 function toStrList(v) {
@@ -307,13 +417,20 @@ function toStrList(v) {
 }
 function toChain(v) {
   const out = [];
+  const seen = new Set();
+  const push = (provider, model) => {
+    const key = `${provider}\u0000${model}`;
+    if (seen.has(key)) return; // 去重：手抄重复条目别进候选链（/status 与勾选框会乱）
+    seen.add(key);
+    out.push({ provider, model });
+  };
   for (const e of asArray(v)) {
     if (e && typeof e === "object") {
       if (typeof e.provider === "string" && e.provider && typeof e.model === "string" && e.model)
-        out.push({ provider: e.provider, model: e.model });
+        push(e.provider, e.model);
     } else if (typeof e === "string") {
       const i = e.indexOf("/");
-      if (i > 0 && i < e.length - 1) out.push({ provider: e.slice(0, i), model: e.slice(i + 1) });
+      if (i > 0 && i < e.length - 1) push(e.slice(0, i), e.slice(i + 1));
     }
   }
   return out;
@@ -403,6 +520,13 @@ export function applyConfigPatch(overrides, patch) {
         continue;
       }
       out[key] = { enabled, maxImages, maxBytes };
+    } else if (key === "contentRescue") {
+      const v = value && typeof value === "object" && !Array.isArray(value) ? value : null;
+      if (!v || (v.enabled !== void 0 && typeof v.enabled !== "boolean")) {
+        bump(key, "contentRescue.enabled 要 true / false");
+        continue;
+      }
+      out[key] = { enabled: v.enabled === void 0 ? true : v.enabled };
     } else if (key === "autoContinue") {
       const v = value && typeof value === "object" && !Array.isArray(value) ? value : null;
       if (!v) {
@@ -479,18 +603,31 @@ export function apply(ctx, rawConfig = {}) {
     project(event, context) {
       const data = event.data;
       if (typeof data !== "object" || data === null || Array.isArray(data)) throw new Error("image/offload: data must be an object");
+      /* 2026-12-09：照官方 compact-image-offload 的四道校验补齐（子代理审查指出搬过来时丢了）：
+       * 只许多一个 targets 键、每个 target 只许 seq+imageIndexes、seq 必须是当前 surface 节点、
+       * 索引严格递增。脏 target 在 append 时就失败，比事后 try/catch 更早、更可归因。 */
+      if (Object.keys(data).length !== 1) throw new Error("image/offload: data must contain only targets");
       const targets = data.targets;
       if (!Array.isArray(targets) || targets.length === 0) throw new Error("image/offload: data must contain a nonempty targets array");
+      const nodes = new Set(context.nodes);
       const messages = new Map();
       for (const target of targets) {
-        const seq = target?.seq;
-        const indexes = target?.imageIndexes;
+        if (typeof target !== "object" || target === null || Array.isArray(target)) throw new Error("image/offload: each target must be an object");
+        if (Object.keys(target).length !== 2) throw new Error("image/offload: each target must contain only seq and imageIndexes");
+        const seq = target.seq;
+        const indexes = target.imageIndexes;
         if (!Number.isSafeInteger(seq) || seq < 0 || !Array.isArray(indexes) || indexes.length === 0) throw new Error("image/offload: each target must contain a seq and nonempty imageIndexes");
+        if (!nodes.has(seq)) throw new Error(`image/offload: target seq ${seq} is not a current surface node`);
+        for (let i = 1; i < indexes.length; i += 1) {
+          if (!Number.isSafeInteger(indexes[i]) || indexes[i] <= indexes[i - 1]) throw new Error("image/offload: imageIndexes must be strictly increasing integers");
+        }
         if (messages.has(seq)) throw new Error(`image/offload: duplicate target seq ${seq}`);
         const source = context.events[seq - context.baseSeq];
         if (source?.type !== "user/message" && source?.type !== "tool/result") throw new Error(`image/offload: target seq ${seq} must be user/message or tool/result`);
         const message = context.messages.get(seq) ?? (source.type === "user/message" ? source.data : source.data.message);
-        messages.set(seq, offloadMessageImages(message, indexes));
+        const next = offloadMessageImages(message, indexes);
+        /* derived message 必须不可变（宿主契约：deriveEventMessage 原样返回它） */
+        messages.set(seq, typeof deepFreeze === "function" ? deepFreeze(next) : Object.freeze(next));
       }
       return messages;
     }
@@ -513,6 +650,8 @@ export function apply(ctx, rawConfig = {}) {
   const startedAt = Date.now();
   let cachedCfg = null;
   let cachedAt = 0;
+  /** 与 cachedCfg 同一拍读出来的覆盖层快照（/status 不再二次读盘） */
+  let cachedOverrides = {};
 
   const logLines = [];
   const pushLog = (level, parts) => {
@@ -560,18 +699,32 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
+  /* 覆盖层读取：解析失败不再让插件崩、也不静默丢用户设置——记下错误、沿用上一次
+   * 成功的覆盖层，并把错误暴露到 /status（设置页红字），用户才知道「你的设置没生效」。 */
+  let lastGoodOverrides = {};
+  let overridesError = null;
   function loadOverrides() {
-    const raw = readJsonSafe(configFile, {});
-    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    try {
+      const raw = readJsonSafe(configFile, {});
+      const ok = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+      lastGoodOverrides = ok;
+      overridesError = null;
+      return ok;
+    } catch (err) {
+      overridesError = String(err?.message ?? err);
+      warn(`${overridesError}；本次按上一次成功的覆盖层继续（原件没动）`);
+      return lastGoodOverrides;
+    }
   }
   function getCfg(force = false) {
     const now = Date.now();
     if (!force && cachedCfg && now - cachedAt < CFG_REFRESH_MS) return cachedCfg;
     cachedAt = now;
-    cachedCfg = resolveConfig({ ...rawConfig, ...loadOverrides() });
+    const overrides = loadOverrides();
+    cachedOverrides = overrides;
+    cachedCfg = resolveConfig({ ...rawConfig, ...overrides });
     return cachedCfg;
   }
-  const cooldownMs = (cfg) => cfg.cooldownMinutes * 60_000;
 
   function stateFor(id, turn) {
     let st = agents.get(id);
@@ -582,6 +735,11 @@ export function apply(ctx, rawConfig = {}) {
         const oldest = agents.keys().next().value;
         if (oldest !== undefined) agents.delete(oldest);
       }
+    } else {
+      /* 每次访问都移到队尾 = LRU：淘汰的应该是最久没动静的会话，
+       * 不是最早创建的（2026-12-09 审查）。 */
+      agents.delete(id);
+      agents.set(id, st);
     }
     if (st.turn !== turn) {
       st.turn = turn;
@@ -709,10 +867,10 @@ export function apply(ctx, rawConfig = {}) {
     }
   });
 
-  /* v0.3.1：失败后不再返回 { kind: "retry" }（回合内换模型会被新守卫整个拒收）。
-   * 改为：记熔断 → 选备选 → agent.model.select() 把会话的持久选择切过去
-   * （往会话写 model/selection，下一回合的 pre-step 就会读到新模型，并自带
-   * [model changed] 提示）→ 当前回合按原错误结束。用户重发即可跑在健康模型上。 */
+  /* 失败落地策略：
+   * - 普通失败（429 / SERVER / AUTH…）：记熔断 → 挑备选 → selectModel 写会话持久选择
+   *   → 本回合按原错误结束，用户重发即跑在新路由上（retry 交给 llm-retry 的节奏）。
+   * - 内容筛 422：step 内只剥图 + 同模型重发一次；换源交给 turn 级救援（见下）。 */
   ctx.on("agent/request-error", async (payload, next) => {
     const downstream = await next();
     if (downstream) return downstream;
@@ -720,6 +878,7 @@ export function apply(ctx, rawConfig = {}) {
       const cfg = getCfg();
       if (!cfg.enabled) return downstream;
       const { agent, provider, failure } = payload;
+      const sessionId = agent?.session?.id ?? agent?.id;
       const code = String(failure?.code ?? "");
       if (cfg.ignoreCodes.has(code)) return downstream;
       const st = stateFor(agent?.id ?? "?", payload.turn ?? 0);
@@ -729,37 +888,28 @@ export function apply(ctx, rawConfig = {}) {
           : { provider, model: st.baseRoute?.model };
       recordBreaker(from.provider, from.model, code, failure, cfg.breakerMinutes);
       st.tried.add(routeKey(from));
-      const screening = isContentScreeningFailure(failure) && cfg.contentFallback;
-      /* 内容审查兜底不受本回合切换上限约束（它是终点救援，不是链上漫游）；
-       * 其余切换受 maxSwitches 约束，防止长失败回合把会话在死端点之间来回钉。
-       * 内容筛救援也有硬顶（maxSwitches+6）：loop 的 retry 无计数（子代理 A 实证），
-       * 全部候选 + 兜底都被筛的极端回合在这里收敛，别无限重试。 */
-      if (st.switches >= (screening ? cfg.maxSwitches + 6 : cfg.maxSwitches)) {
-        log(
-          `${routeLabel(from)} 失败（${code}），本回合已切换 ${st.switches} 次（上限 ${screening ? cfg.maxSwitches + 6 : cfg.maxSwitches}），不再切换`
-        );
-        return downstream;
-      }
-      let cand;
+      /* 2026-12-09 定案（真机全链路取证后改的架构）：
+       * 内容筛（422）在 step 内**只做一件事**——剥旧图 + 同模型重发一次。
+       * 换源/换模型在这一层不可能生效：loop 的 `continue`（dsh-agent-loop:1162）
+       * 会重跑 prepareRequest，而 installModelSelection 取的是本 step 开头
+       * system-prompt/assemble 时快照下来的 selection.assembled（dsh-agent:167-191）；
+       * 此刻去改 selection.current 只影响下一个 step，重发仍在原路由上白烧一次请求
+       * （这正是过去「切了还是 422」的机械原因）。换源统一交给 turn 级救援。 */
+      const screening = isContentScreeningFailure(failure);
+      /* 注意一处**故意的不对称**：子代理会话在这里照常换源（换路由不会造成错位——
+       * 子代理的失败本来就该换条路把它跑完），但 turn 级的「代发继续」对子代理是
+       * 关掉的（父代理已消费子代理的结果，续写会错位）。别顺手把两边改成一致。 */
       if (screening) {
-        /* 三段式救援（2026-11-29 定案）：
-         * ① 剥旧图 + 同模型自动重试——图多被筛是主因（NIM 内容筛对图片数量敏感：
-         *    5 张 200 / 14 张 422，2MB 纯文本 200），剥完原样重发大概率过。
-         *    {kind:"retry"} 是 loop 级同模型重发（不改路由，不违反 selection 守卫），
-         *    用户无感。每回合只自动重试一次，防循环。
-         * ② 重试仍 422（或图已在上限内）→ 同模型换源：筛按端点，剥了图换个 key 有活路；
-         *    select 写会话持久选择，本回合按错误结束、重发即跑在新源上。
-         * ③ 链上没有可用的同模型备源 → contentFallback（官方 deepseek）终点兜底。 */
         if (cfg.imageOffload?.enabled && !st.offloadRetried) {
           let removed = 0;
           try {
-            removed = tryOffloadImagesForAgent(ctx, agent, cfg.imageOffload);
+            removed = tryOffloadImagesForAgent(ctx, agent, cfg.imageOffload, sessionId);
           } catch (imageError) {
             warn(`图片剥离失败（${imageError?.message ?? imageError}），跳过自动重试`);
           }
           if (removed > 0) {
             st.offloadRetried = true;
-            breakers.delete(pairKey(from.provider, from.model)); // 剥图解决了，端点本身没坏，别让它白歇 5 分钟
+            breakers.delete(pairKey(from.provider, from.model)); // 剥图解决了，端点本身没坏，别让它白歇
             warn(
               `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}）——` +
                 `按图片上限 ${cfg.imageOffload.maxImages} 张剥掉最旧的 ${removed} 张（账本不动，请求里换占位），` +
@@ -768,82 +918,52 @@ export function apply(ctx, rawConfig = {}) {
             return { kind: "retry" };
           }
         }
-        /* ② 同模型换源：剥图后换个 key 有活路。 */
-        const sameModelAlt = await pickCandidate(st, from, cfg, { sameModelOnly: true });
-        if (sameModelAlt) {
-          cand = { ...sameModelAlt, why: "content-fallback-same-model" };
-          log(
-            `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}），剥图后仍被筛——` +
-              `切同模型的另一个源 ${routeLabel(cand)}`
-          );
-        } else {
-          /* ③ 没有可用的同模型备源 → 官方兜底。 */
-          cand = { ...cfg.contentFallback, why: "content-fallback" };
-          log(
-            `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}），` +
-              `没有可用的同模型备源，切官方兜底 ${routeLabel(cand)}`
-          );
-        }
-      } else {
-        cand = await pickCandidate(st, from, cfg);
-      }
-      if (cand && routeKey(cand) === routeKey(from)) {
-        /* 兜底/链里挑出的备选与刚失败的是同一条路由（例如官方通道自己被审查），
-         * 切回去等于没切，只会白写一条 model/selection。 */
-        log(`${routeLabel(from)} 失败（${code}），挑中的备选就是它自己，不切换`);
-        cand = undefined;
-      }
-      if (!cand) {
-        log(`${routeLabel(from)} 失败（${code}${failure?.status ? `，HTTP ${failure.status}` : ""}），没有可用备选，不切换`);
+        log(
+          `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}），step 内没得剥；` +
+            `本回合按错误结束，换源与续跑交给 turn 级救援`
+        );
         return downstream;
       }
-      st.tried.add(routeKey(cand));
-      st.currentRoute = { provider: cand.provider, model: cand.model };
-      switchesTotal += 1;
-      const whyLabel = cand.why === "chain" ? "配置链" : cand.why === "content-fallback" ? "内容审查兜底" : "同模型换源";
-      recent.unshift({
-        at: new Date().toISOString(),
-        from: routeLabel(from),
-        to: routeLabel(cand),
-        code,
-        status: failure?.status ?? null,
-        why: whyLabel
-      });
-      if (recent.length > 30) recent.length = 30;
-      const select = agent?.model?.select;
-      if (typeof select === "function") {
-        try {
-          select.call(agent.model, { provider: cand.provider, model: cand.model });
-          st.override = { provider: cand.provider, model: cand.model, since: Date.now() };
-          st.switches += 1;
-          /* 内容筛救援的三段式②③（2026-11-29 升级）：select 之后返回 {kind:"retry"}——
-           * loop 重入 prepareRequest → agent/request waterfall 时 installModelSelection
-           * （dsh-agent:181-192）会把最新持久选择重放进请求，本回合就直接跑在新路由上，
-           * 用户完全无感。守卫检查的是「提案 == selection」，select 先行、重放一致，合法。
-           * （v0.3.1 的「回合内换模型被拒收」教训针对的是改写而不 select 的做法。）
-           * 非内容筛的失败维持旧行为（本回合结束、重发生效）——llm-retry 对那些码
-           * 自有退避节奏，不抢。 */
-          if (screening) {
-            warn(
-              `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}），` +
-                `已切到 ${routeLabel(cand)}（${whyLabel}），自动重试本回合`
-            );
-            return { kind: "retry" };
-          }
-          warn(
-            `${routeLabel(from)} 失败（${code}${failure?.status ? `，HTTP ${failure.status}` : ""}），` +
-              `已把会话切到 ${routeLabel(cand)}（${whyLabel}）；` +
-              `当前回合按原错误结束，重发即跑在 ${routeLabel(cand)} 上`
-          );
-        } catch (selectError) {
-          warn(
-            `${routeLabel(from)} 失败（${code}），选中的备选 ${routeLabel(cand)} 写入会话失败：` +
-              `${selectError?.message ?? selectError}；请手动在模型选择里切换`
-          );
-        }
+      if (st.switches >= cfg.maxSwitches) {
+        log(`${routeLabel(from)} 失败（${code}），本回合已切换 ${st.switches} 次（上限 ${cfg.maxSwitches}），不再切换`);
+        return downstream;
+      }
+      const cand = await pickCandidate(st, from, cfg);
+      const chosen = cand && routeKey(cand) === routeKey(from) ? undefined : cand;
+      if (!chosen) {
+        log(`${routeLabel(from)} 失败（${code}${failure?.status ? `，HTTP ${failure.status}` : ""}），没有可用备选（或挑中的就是它自己），不切换`);
+        return downstream;
+      }
+      st.tried.add(routeKey(chosen));
+      /* 2026-12-09：真机通道是 sessionController.selectModel()，宿主没有 agent.model.select
+       * （旧写法一直空转——这是几十次 422 一次切换都没落下的根因）。 */
+      const switchResult = await selectRoute(sessionId, agent, chosen);
+      if (switchResult.ok) {
+        const actual = switchResult.selected ?? chosen; // 宿主归一化后的真实路由
+        st.currentRoute = { provider: actual.provider, model: actual.model };
+        st.override = { provider: actual.provider, model: actual.model, since: Date.now() };
+        st.switches += 1;
+        switchesTotal += 1;
+        const whyLabel = chosen.why === "chain" ? "配置链" : "同模型换源";
+        recent.unshift({
+          at: new Date().toISOString(),
+          from: routeLabel(from),
+          to: routeLabel(actual),
+          code,
+          status: failure?.status ?? null,
+          why: whyLabel
+        });
+        if (recent.length > 30) recent.length = 30;
+        /* 非内容筛的失败：本回合结束、重发即生效——llm-retry 对那些码自有退避
+         * 节奏，不抢它。内容筛不走到这里（已在上面的分支交给 turn 级救援）。 */
+        warn(
+          `${routeLabel(from)} 失败（${code}${failure?.status ? `，HTTP ${failure.status}` : ""}），` +
+            `已把会话切到 ${routeLabel(actual)}（${whyLabel}）；` +
+            `当前回合按原错误结束，重发即跑在 ${routeLabel(actual)} 上`
+        );
       } else {
         warn(
-          `${routeLabel(from)} 失败（${code}），备选 ${routeLabel(cand)} 可用，但拿不到 agent.model.select()；` +
+          `${routeLabel(from)} 失败（${code}），备选 ${routeLabel(chosen)} 没能写进会话（${switchResult.why}）；` +
             `请手动在模型选择里切换`
         );
       }
@@ -854,15 +974,18 @@ export function apply(ctx, rawConfig = {}) {
     }
   });
 
-  /* 2026-11-29 补：流内 422 兜底。
-   * 背景：NVIDIA NIM 一类上游的 content safety screening 会把「长会话 / 敏感上下文」
-   * 判成 `422: input rejected by content safety screening`（PI_AI_ERROR）。这类失败
-   * 发生在流式返回里，不冒泡到 agent/request-error（它只接请求级失败）——原版
-   * contentFallback 接不到它，用户只能手动切模型（2026-11-29 nvw/z-ai/glm-5.3-flash
-   * 的现场：turn 3 step 90 与 turn 4 step 1 两次 422，没有触发任何自动切换）。
-   * agent/error（emit）是 step/turn 出错的出口，422 会走到这里；识别出来就走与
-   * request-error 完全相同的 contentFallback 动作（记熔断 + agent.model.select）。
-   * 只写会话持久选择、不碰回合内请求，不违反新版 agent-loop 的 selection 守卫。
+  /* 2026-12-09：内容筛（422 content safety screening）救援升到 turn 级。
+   * 背景（真机全链路取证）：
+   *  ① step 内换不了源：loop 的 retry 会重跑 prepareRequest，而 installModelSelection
+   *     取的是本 step 开头快照的 selection.assembled（dsh-agent:167-191）——此刻改
+   *     selection.current 只影响下一个 step，重发仍在老路由上白烧一次请求；
+   *  ② 之前的 agent/error 兜底调 agent.model.select()——宿主根本没有这个属性
+   *     （dsh-agent 只导出 installModelSelection，真正的切换走
+   *     sessionController.selectModel → selectForNextRequest → append model/selection），
+   *     所以那段代码一直是空转：真机上几十次 422 一次切换都没落下。
+   * 现在改成：turn/end 落完（会话空闲、agent 可以接受新选择）之后，用宿主公开的
+   * sessionController.selectModel() 切路由，再往会话里递一条「继续」把回合接上——
+   * 用户看到的就不再是「本轮运行失败」，而是模型自己换了个源接着跑。
    */
   function failureOfError(error) {
     const e = error && typeof error === "object" ? error : {};
@@ -875,76 +998,79 @@ export function apply(ctx, rawConfig = {}) {
     };
   }
 
-  ctx.on("agent/error", (payload) => {
-    try {
-      const cfg = getCfg();
-      if (!cfg.enabled) return;
-      const failure = failureOfError(payload?.error);
-      if (!isContentScreeningFailure(failure)) return;
-      const agent = payload?.agent;
-      const st = stateFor(agent?.id ?? "?", payload?.turn ?? 0);
-      const from = st.currentRoute ?? st.baseRoute;
-      if (!from?.provider) return;
-      /* ① 先试图片剥离（保住原模型）：内容筛多半是图太多，剥旧图比换模型更无损。
-       * 走宿主公开的 sessions 服务 + image/offload 事件协议（与官方
-       * dsh-compaction-image-offload 同一套），账本不动、只在请求里换占位。 */
-      if (cfg.imageOffload?.enabled) {
-        try {
-          const removed = tryOffloadImagesForAgent(ctx, agent, cfg.imageOffload);
-          if (removed > 0) {
-            warn(
-              `${routeLabel(from)} 的内容被上游内容审查拒绝（${failure.code}）——` +
-                `按图片上限 ${cfg.imageOffload.maxImages} 张剥掉最旧的 ${removed} 张（账本不动，请求里换占位）；` +
-                `重发这条消息即跑在原模型上`
-            );
-            return;
+  /* 会话级模型切换：真机通道是 sessionController.selectModel()（宿主公开 API：
+   * 校验模型可用 → selectForNextRequest → append model/selection → 装进下一条请求的
+   * prompt 装配）。老宿主/测试夹具没有它时退回 agent.model.select()（同一个持久选择语义）。
+   *
+   * 返回 `{ ok, selected }`：
+   *  - ok=false 时 `why` 区分「宿主没这条通道」/「宿主拒收这个模型」——两者排障方向
+   *    完全不同（前者要改插件，后者要改配置），日志不能混成一句；
+   *  - selected 是宿主归一化后的真实路由（selectModel 内部会过 resolveCallConfig），
+   *    记 tried / 展示都用它，别用我们请求时的原值（2026-12-09 子代理审查抓的）。 */
+  function selectRoute(sessionId, agent, selection, timeoutMs = 2500) {
+    const controller = safeGet("sessionController");
+    if (controller && typeof controller.selectModel === "function" && sessionId) {
+      /* 宿主 selectModel 内部会 listModels/resolveCallConfig，都没接 signal：
+       * 一个挂死的端点能把调用方永久钉住（request-error 里 await 它时连「停止」都解不开，
+       * 因为 agent-loop 的 throwIfAborted 在 waterfall 之后才跑）。这里加硬超时：
+       * 超时按「没切成功」处理——它只影响下一回合的持久选择，不必在本 step 内完成。 */
+      const work = (async () => {
+        const prevDefault = (() => {
+          try {
+            return safeGet("agentDefaultModel")?.currentSelection?.() ?? null;
+          } catch {
+            return null;
           }
-        } catch (imageError) {
-          warn(`图片剥离失败（${imageError?.message ?? imageError}），退回切模型兜底`);
-        }
-      }
-      /* ② 剥不动（没图可剥 / 没开 / 失败）→ 换模型兜底。 */
-      if (!cfg.contentFallback) return;
-      const cand = cfg.contentFallback;
-      /* 已经在这条兜底路由上（request-error 先接过一次）就不重复写 selection。 */
-      if (routeKey(cand) === routeKey(from)) return;
-      recordBreaker(from.provider, from.model, failure.code, failure, cfg.breakerMinutes);
-      const select = agent?.model?.select;
-      if (typeof select !== "function") {
-        warn(
-          `${routeLabel(from)} 的内容被上游内容审查拒绝（${failure.code}），拿不到 agent.model.select()；` +
-            `请手动在模型选择里切换`
-        );
-        return;
-      }
-      try {
-        select.call(agent.model, { provider: cand.provider, model: cand.model });
-        st.override = { provider: cand.provider, model: cand.model, since: Date.now() };
-        st.currentRoute = { provider: cand.provider, model: cand.model };
-        switchesTotal += 1;
-        recent.unshift({
-          at: new Date().toISOString(),
-          from: routeLabel(from),
-          to: routeLabel(cand),
-          code: failure.code,
-          status: failure.status ?? null,
-          why: "内容审查兜底（流内）"
+        })();
+        const result = await controller.selectModel({
+          sessionId,
+          provider: selection.provider,
+          model: selection.model,
+          ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort })
         });
-        if (recent.length > 30) recent.length = 30;
-        warn(
-          `${routeLabel(from)} 的内容被上游内容审查拒绝（${failure.code}${failure.status ? `，HTTP ${failure.status}` : ""}）——` +
-            `流内错误不经过 agent/request-error，这里补接：已把会话切到 ${routeLabel(cand)}，重发即生效`
-        );
-      } catch (selectError) {
-        warn(
-          `${routeLabel(from)} 内容审查失败，切 ${routeLabel(cand)} 写入会话失败：` +
-            `${selectError?.message ?? selectError}；请手动在模型选择里切换`
-        );
-      }
-    } catch (error) {
-      warn(`流内错误兜底失败，按默认处理：${error?.message ?? error}`);
+        /* 宿主 selectModel 会顺手把「全局默认模型」也改掉（saveSelection）——
+         * 一次 422 救援不该永久改掉用户新建会话的默认模型，切完改回去。 */
+        if (prevDefault?.provider && prevDefault?.model) {
+          try {
+            const dflt = safeGet("agentDefaultModel");
+            if (dflt && typeof dflt.saveSelection === "function") {
+              Promise.resolve(dflt.saveSelection(prevDefault)).catch(() => {});
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+        return result;
+      })();
+      let timer;
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs);
+        if (typeof timer?.unref === "function") timer.unref();
+      });
+      return Promise.race([work.then((r) => ({ ok: true, result: r }), (err) => ({ ok: false, why: `宿主拒收这次切换：${err?.message ?? err}` })), timeout.then(() => ({ ok: false, why: `宿主 ${timeoutMs}ms 内没确认切换（端点可能挂死）` }))])
+        .then((outcome) => {
+          clearTimeout(timer);
+          if (!outcome.ok) return { ok: false, why: outcome.why };
+          const sel = outcome.result?.selected;
+          const selected =
+            sel && typeof sel.provider === "string" && typeof sel.model === "string"
+              ? { provider: sel.provider, model: sel.model, ...(sel.reasoningEffort === undefined ? {} : { reasoningEffort: sel.reasoningEffort }) }
+              : { provider: selection.provider, model: selection.model };
+          return { ok: true, selected };
+        })
+        .catch((err) => ({ ok: false, why: `切换失败：${err?.message ?? err}` }));
     }
-  });
+    const select = agent?.model?.select;
+    if (typeof select === "function") {
+      try {
+        select.call(agent.model, { provider: selection.provider, model: selection.model });
+        return { ok: true, selected: { provider: selection.provider, model: selection.model } };
+      } catch (err) {
+        return { ok: false, why: `agent.model.select 抛错：${err?.message ?? err}` };
+      }
+    }
+    return { ok: false, why: "宿主没有 sessionController.selectModel" };
+  }
 
   // ---------------------------------------------------------------- 输出截断自动续写（2026-12-05 并入）
   /* 模型输出撞到 maxTokens 上限时，turn/end 的 reason.kind === "max-tokens"，
@@ -953,26 +1079,299 @@ export function apply(ctx, rawConfig = {}) {
    * 模型接着上次的输出继续，上下文无损。防循环：同一会话连续续写有上限
    * （autoContinue.maxContinues，默认 3），正常完成即清零，递送失败不占额度。 */
   const continuesBySession = new Map(); // sessionId -> { turn, count }
+  /** 内容筛 turn 级救援链：sessionId -> { turn, count, tried:Set, offloaded, lastWhy, lastTo } */
+  const screeningRescue = new Map();
   let promptSeq = 0;
+  /** 待触发的救援定时器（插件卸载时清掉，别在宿主已经卸载后还去动会话） */
+  const pendingRescueTimers = new Set();
+  let disposed = false;
+
+  /** 两张会话表都只增不减会长住内存：超过上限就丢最早的那条（下一轮自然重建）。 */
+  function capMap(map, max) {
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  /* 插件卸载时把还没跑的救援定时器清掉：宿主已经卸了我们，就别再去动会话状态。 */
+  ctx.effect(() => () => {
+    disposed = true;
+    for (const timer of pendingRescueTimers) clearTimeout(timer);
+    pendingRescueTimers.clear();
+  }, "dsh-model-failover: rescue timers");
+
+  /** 往会话里递一条「继续」（与输入框同一条路）；返回是否递出。
+   *
+   * 签名以宿主为准（2026-12-09 复核 `dsh-api-session-controller:3217-3229`）：
+   * service 这一层是 `prompt(request, signal)` —— 第一行 `signal.throwIfAborted()`，
+   * 消息来源（source）由 facade 自己按 `requestId` + `clientTimeZone` 造，调用方
+   * 不许传 source。所以这里必须传真 AbortSignal，不能拿它当 source。
+   *
+   * 正文只用配置里那句（默认「继续」），不带 `[内容筛救援 1/10]` 前缀：这条是
+   * **永久写进账本的 user 消息**，前缀会一直污染上下文、还会让模型谈论故障转移。
+   * 可追溯性交给日志/状态卡/requestId。
+   */
+  function queueContinue(sessionId, tag, requestText, onFail) {
+    const controller = safeGet("sessionController");
+    if (!controller || typeof controller.prompt !== "function") {
+      warn("sessionController 不可用，无法自动继续");
+      if (onFail) onFail();
+      return false;
+    }
+    promptSeq += 1;
+    const requestId = `auto-continue-${sessionId}-${tag}-${promptSeq}`;
+    const short = String(sessionId).slice(0, 14);
+    let p;
+    try {
+      p = controller.prompt(
+        { requestId, sessionId, mode: "queue", content: [{ type: "text", text: requestText }] },
+        AbortSignal.timeout(20000)
+      );
+    } catch (err) {
+      warn(`自动继续递送失败（会话 ${short}…）：${err?.message ?? err}`);
+      if (onFail) onFail();
+      return false;
+    }
+    if (p && typeof p.then === "function") {
+      Promise.resolve(p).catch((err) => {
+        warn(`自动继续递送失败（会话 ${short}…）：${err?.message ?? err}`);
+        if (onFail) onFail();
+      });
+    }
+    return true;
+  }
+
+  /**
+   * turn 级内容筛救援：turn/end 落完（会话空闲）后调用，三段式：
+   *  ① 剥旧图（保住原模型，代价最小）→ 递「继续」；
+   *  ② 同模型换源（筛按端点，换个 key 有活路）→ selectModel 切路由 + 递「继续」；
+   *  ③ 没有可用的同模型备源 → contentFallback 终点兜底 + 递「继续」。
+   * 会话级 tried 记住已试过的路由（跨回合不复用），连续救援次数有硬顶，防死循环。
+   */
+  async function rescueScreeningTurn(session, turn, failure, cfg) {
+    if (disposed) return;
+    const sessionId = session?.id;
+    if (!sessionId) return;
+    /* 子代理会话排除（2026-12-05 定案）：父代理在子代理 turn 结束时已拿到（失败/截断的）
+     * 结果继续往下走，此时给子会话续写/换源都是错位动作。主会话照常救援。 */
+    if (session?.header?.origin === "subagent") return;
+    const short = String(sessionId).slice(0, 14);
+    /* 救援链只在「相邻回合」内延续：隔了很久/中间按过停止/续写过，旧 count 与旧 tried
+     * 都不该继续算（否则几小时后同一会话再 422 会一开口就说「已达上限」）。 */
+    const prevRec = screeningRescue.get(sessionId);
+    const rec =
+      prevRec && typeof prevRec.turn === "number" && (prevRec.turn === turn || prevRec.turn === turn - 1)
+        ? prevRec
+        : { turn, count: 0, tried: new Set(), offloaded: false, offloadTurn: undefined, lastWhy: null, lastTo: null, actedTurn: undefined };
+    /* 同一回合只救一次（2026-12-09 子代理审查抓的）：turn/end 可能被重放或双投递，
+     * 不设这道闸就会写两次选择、递两条「继续」，白烧一次救援额度。 */
+    if (rec.actedTurn === turn) return;
+    /* 立刻占坑（不是等动作做完才标）：同一回合的 turn/end 可能双投递/重放，两个
+     * setTimeout 会各跑一遍救援——中间那些 await 正是窗口期。 */
+    rec.actedTurn = turn;
+    rec.turn = turn;
+    screeningRescue.set(sessionId, rec);
+    capMap(screeningRescue, 200);
+    const limit = (cfg.maxSwitches ?? 3) <= 0 ? 0 : (cfg.maxSwitches ?? 3) + 2;
+    if (limit === 0) {
+      rec.lastWhy = "maxSwitches=0（不切换）";
+      log(`会话 ${short}… 内容筛失败，但 maxSwitches=0 表示不切换，跳过救援`);
+      return;
+    }
+    if (rec.count >= limit) {
+      rec.lastWhy = `达上限（${rec.count}/${limit}）停手`;
+      warn(`会话 ${short}… 的内容筛救援已连续 ${rec.count} 次（上限 ${limit}），停止自动救援`);
+      return;
+    }
+    const agentsSvc = safeGet("agents");
+    const agent = agentsSvc && typeof agentsSvc.get === "function" ? agentsSvc.get(sessionId) : null;
+    /* agent 若还在跑别的回合（并发/竞态），此刻写选择会在回合中途改持久选择：
+     * 只认 idle 的 agent。agent.status 只有 "idle"/"running" 两种取值
+     * （dsh-agent-loop:793），所以「running」是暂态——重排一次再试，别直接放弃
+     * （0ms 定时器偶尔会抢在 loop 置 idle 之前，放弃就等于这条 422 不救了）。 */
+    const agentStatus = agent?.status;
+    if (typeof agentStatus === "string" && agentStatus !== "idle") {
+      const retries = (rec.statusRetries ?? 0) + 1;
+      rec.statusRetries = retries;
+      if (retries <= 3) {
+        rec.actedTurn = undefined; // 让这次重排能进来
+        const timer = setTimeout(() => {
+          pendingRescueTimers.delete(timer);
+          if (disposed) return;
+          rescueScreeningTurn(session, turn, failure, cfg).catch((err) =>
+            warn(`内容筛救援失败，按默认放行：${err?.message ?? err}`)
+          );
+        }, 150 * retries);
+        pendingRescueTimers.add(timer);
+        return;
+      }
+      rec.lastWhy = `agent 一直不是 idle（${agentStatus}），跳过`;
+      warn(`会话 ${short}… 内容筛救援时 agent 状态一直是 ${agentStatus}，跳过自动救援`);
+      return;
+    }
+    const st = stateFor(agent?.id ?? sessionId, turn);
+    const header = typeof session?.requestHeader === "function" ? session.requestHeader()?.config : undefined;
+    /* 归因以「真的发出去的那次请求」为准（request/header 是落盘的），内存里的
+     * currentRoute 只是个意图；两者不一致时信 header（2026-12-09 审查）。 */
+    const from = header?.provider
+      ? { provider: header.provider, model: header.model }
+      : (st.currentRoute ?? st.baseRoute);
+    if (!from?.provider) {
+      warn(`会话 ${short}… 的内容筛救援拿不到当前路由，跳过`);
+      return;
+    }
+    const code = failure.code || "PI_AI_ERROR";
+    /* ① 剥图（每回合一次；剥过的图不会重复剥——投影里已带的 offloaded 块会被跳过）。
+     * 直接用本次的 sessionId 找会话：冷会话时 agents.get 可能拿不到 live agent。 */
+    if (rec.offloadTurn !== turn) {
+      rec.offloadTurn = turn;
+      rec.offloaded = false; // 新回合可能又贴了新图，剥图额度按回合给
+      st.offloadRetried = false;
+    }
+    if (cfg.imageOffload?.enabled && !rec.offloaded) {
+      let removed = 0;
+      try {
+        removed = tryOffloadImagesForAgent(ctx, agent, cfg.imageOffload, sessionId);
+      } catch (imageError) {
+        warn(`图片剥离失败（${imageError?.message ?? imageError}），跳过这一档`);
+      }
+      if (removed > 0) {
+        rec.offloaded = true;
+        rec.actedTurn = turn;
+        st.offloadRetried = true;
+        rec.lastWhy = `剥旧图（${removed} 张）`;
+        rec.lastTo = routeLabel(from);
+        breakers.delete(pairKey(from.provider, from.model)); // 剥图就能过，端点本身没坏
+        rec.count += 1;
+        const text = cfg.autoContinue?.promptText ?? "继续";
+        warn(
+          `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}）——` +
+            `剥掉最旧的 ${removed} 张图（账本不动，请求里换占位），自动在原模型上接着跑`
+        );
+        queueContinue(sessionId, `screen-offload-${turn}-${rec.count}`, text, () => {
+          rec.count = Math.max(0, rec.count - 1);
+        });
+        return;
+      }
+    }
+    if (!cfg.contentFallback) {
+      warn(`${routeLabel(from)} 的内容被上游内容审查拒绝（${code}），没有配兜底模型，不切换`);
+      return;
+    }
+    /* ② 同模型换源（跨回合去重：rec.tried）；③ 都不行走兜底。 */
+    /* 候选循环（2026-12-09 审查）：链首写错一个 provider / 模型下架 / reasoningEffort
+     * 不被支持，宿主 selectModel 会拒——原实现就此放弃本回合，等于白瞎一轮。
+     * 现在按顺序试：同模型备源 → 兜底，最多 4 次，命中即停。 */
+    const attempts = [];
+    let switchResult = { ok: false, why: "没有候选" };
+    let cand = null;
+    for (let i = 0; i < 4; i += 1) {
+      const alt = await pickCandidate({ ...st, tried: new Set([...(st.tried ?? []), ...rec.tried, ...attempts.map(routeKey)]) }, from, cfg, { sameModelOnly: true });
+      const next = alt
+        ? { ...alt, why: "content-rescue-same-model" }
+        : (attempts.length === 0 ? { ...cfg.contentFallback, why: "content-rescue-fallback" } : null);
+      if (!next) break;
+      if (routeKey(next) === routeKey(from)) break;
+      if (attempts.some((a) => routeKey(a) === routeKey(next))) break;
+      attempts.push(next);
+      switchResult = await selectRoute(sessionId, agent, next);
+      if (switchResult.ok) {
+        cand = next;
+        break;
+      }
+      /* 超时说明宿主那边可能还在写（后台 work 没取消）：再试下一个候选会写出
+       * 第二条互相打架的 selection，宁可停手等下一回合。 */
+      if (/没确认切换|没在 \d+ms 内/.test(String(switchResult.why ?? ""))) break;
+      rec.tried.add(routeKey(next)); // 这个源宿主拒收，别在同一回合再选它
+      warn(`没能切到 ${routeLabel(next)}（${switchResult.why}），试下一个候选`);
+    }
+    if (!cand || !switchResult.ok) {
+      rec.actedTurn = turn;
+      rec.lastWhy = switchResult.why ?? "没有可用的候选路由";
+      warn(
+        `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}），没有能切成功的候选（${rec.lastWhy}）；` +
+          `请手动在模型选择里切换`
+      );
+      return;
+    }
+    const actual = switchResult.selected ?? cand; // 宿主归一化后的真实路由
+    rec.tried.add(routeKey(actual));
+    rec.actedTurn = turn;
+    recordBreaker(from.provider, from.model, code, failure, cfg.breakerMinutes);
+    st.tried.add(routeKey(actual));
+    st.currentRoute = { provider: actual.provider, model: actual.model };
+    st.override = { provider: actual.provider, model: actual.model, since: Date.now() };
+    switchesTotal += 1;
+    const whyLabel = cand.why === "content-rescue-same-model" ? "同模型换源" : "内容审查兜底";
+    recent.unshift({
+      at: new Date().toISOString(),
+      from: routeLabel(from),
+      to: routeLabel(actual),
+      code,
+      status: failure.status ?? null,
+      why: `内容筛·${whyLabel}`
+    });
+    if (recent.length > 30) recent.length = 30;
+    rec.count += 1;
+    rec.lastWhy = `切到 ${routeLabel(actual)}（${whyLabel}）`;
+    rec.lastTo = routeLabel(actual);
+    const text = cfg.autoContinue?.promptText ?? "继续";
+    warn(
+      `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}${failure.status ? `，HTTP ${failure.status}` : ""}）——` +
+        `已把会话切到 ${routeLabel(actual)}（${whyLabel}），接着自动往下跑`
+    );
+    queueContinue(sessionId, `screen-${turn}-${rec.count}`, text, () => {
+      rec.count = Math.max(0, rec.count - 1);
+    });
+  }
 
   ctx.on("session/event", (session, event) => {
     try {
       if (event.type !== "turn/end") return;
       const cfg = getCfg();
-      if (!cfg.enabled || !cfg.autoContinue?.enabled) return;
+      if (!cfg.enabled) return;
       const reason = event.data?.reason ?? {};
       const sessionId = session?.id;
       if (!sessionId) return;
       if (reason.kind === "completed") {
         continuesBySession.delete(sessionId); // 正常完成 → 连续续写计数清零
+        screeningRescue.delete(sessionId); // 救援链收敛（下一条 422 重新计数）
         return;
       }
-      if (reason.kind === "error" || reason.kind === "aborted") {
-        /* 出错/中止结束的会话：条目清掉（顺手防 Map 缓涨），但不触发续写 */
+      if (reason.kind === "aborted") {
         continuesBySession.delete(sessionId);
+        screeningRescue.delete(sessionId); // 用户按了停止 = 救援链到此为止，别让旧计数活在几小时后
+        return;
+      }
+      if (reason.kind === "error") {
+        continuesBySession.delete(sessionId);
+        const failure = failureOfError(reason.error);
+        if (!isContentScreeningFailure(failure)) {
+          screeningRescue.delete(sessionId);
+          return;
+        }
+        if (cfg.contentRescue?.enabled === false) {
+          log(`会话 ${String(sessionId).slice(0, 14)}… 内容筛失败，但自动救援关着（contentRescue.enabled=false），不动`);
+          return;
+        }
+        /* 422：等这一回合真正落完（会话空闲、agent 可接受新选择）再动手——
+         * turn/end 是在 loop 的 finally 里 append 的，同步回调时回合还没收尾。 */
+        const turn = event.data?.turn ?? 0;
+        const timer = setTimeout(() => {
+          pendingRescueTimers.delete(timer);
+          if (disposed) return;
+          rescueScreeningTurn(session, turn, failure, cfg).catch((err) =>
+            warn(`内容筛救援失败，按默认放行：${err?.message ?? err}`)
+          );
+        }, 0);
+        pendingRescueTimers.add(timer);
         return;
       }
       if (reason.kind !== "max-tokens") return;
+      screeningRescue.delete(sessionId); // 截断续写是新的一段，旧救援计数不该继承
+      if (!cfg.autoContinue?.enabled) return;
       /* 子代理（subagent）会话排除（2026-12-05）：父代理在子代理 turn 结束时已经
        * 拿到截断的部分结果继续往下走了——此时递「继续」给子会话，续写内容无人
        * 接收（错位）。子代理的截断由派发侧控制（任务说明里要求精炼输出）。 */
@@ -987,42 +1386,13 @@ export function apply(ctx, rawConfig = {}) {
         warn(`会话 ${String(sessionId).slice(0, 14)}… 第 ${turn} 轮输出再次截断，已连续自动续写 ${rec.count} 次（上限 ${maxContinues}），停止续写`);
         return;
       }
-      const controller = ctx.get?.("sessionController") ?? null;
-      if (!controller || typeof controller.prompt !== "function") {
-        warn("sessionController 不可用，无法自动续写");
-        return;
-      }
       rec.turn = turn;
       rec.count += 1;
       continuesBySession.set(sessionId, rec);
-      promptSeq += 1;
-      const text = `[自动续写 ${rec.count}/${maxContinues}] ${cfg.autoContinue.promptText}`;
-      const requestId = `auto-continue-${sessionId}-${turn}-${rec.count}-${promptSeq}`;
+      capMap(continuesBySession, 200);
       log(`会话 ${String(sessionId).slice(0, 14)}… 第 ${turn} 轮输出被 maxTokens 截断，自动续写（${rec.count}/${maxContinues}）`);
-      let p;
-      try {
-        p = controller.prompt(
-          {
-            requestId,
-            sessionId,
-            mode: "queue",
-            content: [{ type: "text", text }],
-            clientTimeZone: "Asia/Shanghai"
-          },
-          AbortSignal.timeout(15000)
-        );
-      } catch (syncErr) {
-        /* 同步抛错不占额度（与异步 reject 同款退款） */
-        rec.count -= 1;
-        warn(`自动续写递送失败（会话 ${String(sessionId).slice(0, 14)}…）：${syncErr?.message ?? syncErr}`);
-        return;
-      }
-      if (p && typeof p.catch === "function") {
-        p.catch((err) => {
-          warn(`自动续写递送失败（会话 ${String(sessionId).slice(0, 14)}…）：${err?.message ?? err}`);
-          rec.count -= 1; // 没递进去不占额度
-        });
-      }
+      const text = cfg.autoContinue.promptText;
+      if (!queueContinue(sessionId, `continue-${turn}-${rec.count}`, text)) rec.count -= 1; // 没递进去不占额度
     } catch (err) {
       warn(`处理会话事件失败，按默认放行：${err?.message ?? err}`);
     }
@@ -1038,29 +1408,54 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  function send(res, code, obj) {
-    if (res.writableEnded) return;
-    res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  function send(res, code, obj, extraHeaders) {
+    if (res.writableEnded || res.headersSent) return;
+    res.writeHead(code, {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...(extraHeaders ?? {})
+    });
     res.end(JSON.stringify(obj, null, 2));
   }
 
-  /** 读请求体：收 Buffer 再一次性解码，汉字不会被 chunk 切断成替换符 */
+  /** 读请求体：收 Buffer 再一次性解码，汉字不会被 chunk 切断成替换符。
+   *  超限不掐连接（掐了浏览器只会看到 Failed to fetch）：排空剩余数据再回 413。 */
   function readBody(req, maxBytes = 1_000_000) {
     return new Promise((resolve, reject) => {
       const chunks = [];
       let size = 0;
+      let done = false;
+      const fail = (err) => {
+        if (done) return;
+        done = true;
+        try { req.removeAllListeners("data"); } catch { /* ignore */ }
+        try { req.resume(); } catch { /* ignore */ }
+        reject(err);
+      };
       req.on("data", (c) => {
+        if (done) return;
         const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
         size += b.length;
         if (size > maxBytes) {
-          req.destroy();
-          reject(new Error("body too large"));
+          const err = new Error(`请求体超过 ${maxBytes} 字节`);
+          err.statusCode = 413;
+          fail(err);
           return;
         }
         chunks.push(b);
       });
-      req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-      req.on("error", reject);
+      req.on("end", () => {
+        if (done) return;
+        done = true;
+        resolve(Buffer.concat(chunks).toString("utf8"));
+      });
+      req.on("error", (err) => fail(err));
+      req.on("close", () => {
+        if (done) return;
+        const err = new Error("客户端提前断开");
+        err.statusCode = 499;
+        fail(err);
+      });
     });
   }
 
@@ -1068,11 +1463,23 @@ export function apply(ctx, rawConfig = {}) {
     return async (req, res) => {
       const conn = safeGet("connection");
       if (!conn) return send(res, 503, { ok: false, error: "connection 服务还没就绪" });
+      /* 来源校验（2026-12-09 修）：conn.requestRejection 返回的是**状态码数字**，
+       * 不是 {status,message}；方法缺失时必须关死（503），不能静默放行。 */
+      let rejection;
       try {
-        const rejection = conn.requestRejection?.(req);
-        if (rejection) return send(res, rejection.status ?? 403, { ok: false, error: rejection.message ?? "forbidden" });
+        rejection = typeof conn.requestRejection === "function" ? conn.requestRejection(req) : 503;
       } catch {
         return send(res, 503, { ok: false, error: "信任检查失败" });
+      }
+      if (rejection) {
+        const code = typeof rejection === "number" ? rejection : (rejection.status ?? 403);
+        const message =
+          typeof rejection === "object" && rejection.message
+            ? rejection.message
+            : code === 401
+              ? "需要宿主会话（请从 GUI 打开设置页）"
+              : "这个来源不允许访问";
+        return send(res, code, { ok: false, error: message });
       }
       try {
         await handler(req, res);
@@ -1082,17 +1489,16 @@ export function apply(ctx, rawConfig = {}) {
     };
   }
 
-  function agentRows(cfg) {
+  function agentRows() {
     const rows = [];
     for (const [id, st] of agents) {
       rows.push({
         id,
+        sessionId: id,
         turn: st.turn,
         base: st.baseRoute ? routeLabel(st.baseRoute) : null,
         current: st.currentRoute ? routeLabel(st.currentRoute) : null,
-        override: st.override
-          ? `已选备选 ${routeLabel(st.override)}（重发即生效）`
-          : null,
+        override: st.override ? `已选备选 ${routeLabel(st.override)}（重发即生效）` : null,
         switches: st.switches
       });
       if (rows.length >= 20) break;
@@ -1102,24 +1508,24 @@ export function apply(ctx, rawConfig = {}) {
 
   function breakerRows() {
     const now = Date.now();
-    const rows = [];
+    const alive = [];
     for (const [key, bk] of breakers) {
       if (now >= bk.until) {
         breakers.delete(key);
         continue;
       }
       const i = key.indexOf("\u0000");
-      rows.push({
+      alive.push({
         provider: key.slice(0, i),
         model: key.slice(i + 1),
         code: bk.code,
         at: bk.at,
         restMs: bk.until - now
       });
-      if (rows.length >= 10) break;
     }
-    rows.sort((x, y) => y.restMs - x.restMs);
-    return rows;
+    /* 先全量排序再截前 10（原来先 break 再排序 = 展示的是插入序前 10，不是最久的 10） */
+    alive.sort((x, y) => y.restMs - x.restMs);
+    return alive.slice(0, 10);
   }
 
   function buildStatus() {
@@ -1127,9 +1533,9 @@ export function apply(ctx, rawConfig = {}) {
     return {
       ok: true,
       plugin: { name, version: VERSION, uptimeMs: Date.now() - startedAt },
-      config: { effective: configToJson(cfg), overrides: loadOverrides() },
+      config: { effective: configToJson(cfg), overrides: cachedOverrides, overridesError },
       counters: { switchesTotal, agentsTracked: agents.size },
-      agents: agentRows(cfg),
+      agents: agentRows(),
       recent,
       breakers: breakerRows(),
       autoContinue: {
@@ -1137,6 +1543,18 @@ export function apply(ctx, rawConfig = {}) {
         maxContinues: cfg.autoContinue?.maxContinues ?? 3,
         promptText: cfg.autoContinue?.promptText ?? "继续",
         actives: [...continuesBySession.entries()].map(([sessionId, rec]) => ({ sessionId, count: rec.count }))
+      },
+      contentRescue: {
+        enabled: cfg.contentRescue?.enabled !== false,
+        actives: [...screeningRescue.entries()].map(([sessionId, rec]) => ({
+          sessionId,
+          turn: rec.turn,
+          count: rec.count,
+          tried: [...rec.tried],
+          offloaded: rec.offloaded === true,
+          lastWhy: rec.lastWhy ?? null,
+          lastTo: rec.lastTo ?? null
+        }))
       },
       providers: knownProviders(),
       paths: { dataDir, configFile },
@@ -1178,14 +1596,31 @@ export function apply(ctx, rawConfig = {}) {
           if (req.method === "GET") {
             return send(res, 200, { ok: true, effective: configToJson(getCfg(true)), overrides: loadOverrides() });
           }
-          if (req.method !== "POST") return send(res, 405, { ok: false, error: "只接受 GET / POST" });
+          if (req.method !== "POST") {
+            return send(res, 405, { ok: false, error: "只接受 GET / POST" }, { allow: "GET, POST" });
+          }
           let patch = {};
+          let rawBody = "";
           try {
-            patch = JSON.parse((await readBody(req)) || "{}");
-          } catch {
-            const err = new Error("正文不是 JSON");
+            rawBody = await readBody(req);
+            patch = JSON.parse(rawBody || "{}");
+          } catch (err) {
+            const wrapped = new Error(err?.statusCode === 413 ? err.message : "正文不是 JSON");
+            wrapped.statusCode = err?.statusCode ?? 400;
+            throw wrapped;
+          }
+          if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+            const err = new Error("正文要是一个对象");
             err.statusCode = 400;
             throw err;
+          }
+          /* 回到补丁默认（设置页「全部还原」）：清空覆盖层文件内容，而不是逐键发 null
+           * ——逐键发 null 时 contentFallback 的 null 语义是「关闭兜底」，两种意图会打架。 */
+          if (patch.reset === true) {
+            atomicWriteJson(configFile, {});
+            getCfg(true);
+            log("设置页清空了覆盖层（全部回落补丁默认）");
+            return send(res, 200, { ok: true, accepted: ["reset"], rejected: [], effective: configToJson(getCfg(true)), overrides: {} });
           }
           const result = applyConfigPatch(loadOverrides(), patch);
           if (result.ok) {

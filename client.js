@@ -145,6 +145,7 @@ window.__ModuleLoader__.load({
     function BodySection() {
       const [status, setStatus] = useState(null)
       const [error, setError] = useState('')
+      const [saveError, setSaveError] = useState('')
       const [busy, setBusy] = useState('')
       const [notice, setNotice] = useState('')
       const [form, setForm] = useState(null)
@@ -188,6 +189,7 @@ window.__ModuleLoader__.load({
         async (payload) => {
           setBusy('config')
           setNotice('')
+          setSaveError('')
           try {
             const r = await fetch(API + '/config', {
               method: 'POST',
@@ -196,16 +198,18 @@ window.__ModuleLoader__.load({
             })
             const j = await r.json().catch(() => ({}))
             if (j.rejected?.length) {
-              setError(j.rejected.map((x) => `${x.key}：${x.why}`).join('；'))
+              /* 保存被拒的文案单独存：5 秒轮询的 load() 成功会清 error，不能让它顺手清掉 */
+              setSaveError(j.rejected.map((x) => `${x.key}：${x.why}`).join('；'))
             } else if (j.ok) {
-              setError('')
               setNotice('改好了，立刻生效')
+            } else if (!r.ok) {
+              setSaveError(`保存没送到（HTTP ${r.status}）：${j.error ?? '宿主没给原因'}`)
             } else {
-              setError('一个都没改')
+              setSaveError('一个都没改（宿主没说明原因）')
             }
             await load()
           } catch (err) {
-            setError(String(err?.message ?? err))
+            setSaveError(String(err?.message ?? err))
           } finally {
             setBusy('')
           }
@@ -232,6 +236,7 @@ window.__ModuleLoader__.load({
         excludeSet: new Set(cfg.excludeProviders ?? []),
         ignoreCodes: (cfg.ignoreCodes ?? []).join('、'),
         chainSel: new Set((cfg.chain ?? []).map((e) => ck(e.provider, e.model))),
+        contentRescueEnabled: cfg.contentRescue?.enabled !== false,
         imageOffloadEnabled: cfg.imageOffload?.enabled !== false,
         imageOffloadMaxImages: cfg.imageOffload?.maxImages ?? 4,
         imageOffloadMaxBytesKB: Math.round((cfg.imageOffload?.maxBytes ?? 524288) / 1024),
@@ -244,17 +249,32 @@ window.__ModuleLoader__.load({
       const agents = status.agents ?? []
       const counts = status.counters ?? {}
       const overrides = status.config?.overrides ?? {}
-      const overrideKeys = Object.keys(overrides).filter((k) => overrides[k] !== null)
+      const overrideKeys = Object.keys(overrides)
       const breakers = status.breakers ?? []
       const breakerText = breakers.length
         ? `${breakers.slice(0, 3).map((b) => `${b.provider}/${b.model}（${fmtAge(b.restMs)}后解禁）`).join('、')}${breakers.length > 3 ? ` 等 ${breakers.length} 个` : ''}`
         : '没有'
+      const rescueChains = status.contentRescue?.actives ?? []
+      const rescueText = status.contentRescue?.enabled === false
+        ? '关着'
+        : rescueChains.length
+          ? `${rescueChains.length} 条在救援链上：${rescueChains
+              .slice(0, 2)
+              .map((r) => `${String(r.sessionId).slice(-8)}（第 ${r.count} 次${r.lastTo ? ` · ${r.lastTo}` : ''}）`)
+              .join('、')}${rescueChains.length > 2 ? ' 等' : ''}`
+          : '开着，当前没有在救的会话'
 
       const dirRows = dir.rows ?? []
       const dirKeys = new Set()
       for (const row of dirRows) for (const m of row.models ?? []) dirKeys.add(ck(row.provider, m))
       const extras = (cfg.chain ?? []).filter((e) => !dirKeys.has(ck(e.provider, e.model)))
       const excludedSet = cur.excludeSet ?? new Set()
+      /* 已排除但目录里看不到的 provider：也要给一个勾选框，否则目录加载失败/该 provider
+       * 被摘掉之后，这个排除永远取消不了（只能手改 config.json）。 */
+      const dirProviders = new Set(dirRows.map((r) => r.provider))
+      const staleExcludes = [...excludedSet].filter((p) => !dirProviders.has(p))
+      /* 勾选顺序就是故障转移顺序：给每个已勾的项标个号，别让「取消再勾」悄悄换序 */
+      const chainOrder = new Map([...(cur.chainSel ?? [])].map((k, i) => [k, i + 1]))
       const toggleChain = (provider, model) => {
         const next = new Set(cur.chainSel ?? [])
         const k = ck(provider, model)
@@ -274,14 +294,18 @@ window.__ModuleLoader__.load({
         'div',
         { style: C.wrap },
         h('div', null, h('div', { style: C.h2 }, NAMES.nav), h('p', { style: C.sub }, '模型报错（429、限流、宕了）之后，自动换一条能用的路线把话接着说完：先走你勾的备选模型，都没有再自动找同模型的备用源。切失败的模型歇几分钟再考虑，不每个回合都白撞一遍。')),
-        error ? h('div', { style: C.err }, error) : null,
+        error ? h('div', { style: C.err }, `读不到运行状态：${error}`) : null,
+        saveError ? h('div', { style: C.err }, saveError) : null,
+        status?.config?.overridesError
+          ? h('div', { style: C.err }, `覆盖层没读出来（正在用上一次的值）：${status.config.overridesError}`)
+          : null,
         notice ? h('div', { style: C.ok }, notice) : null,
 
         h(
           Card,
           {
             title: '运行状态',
-            right: h('span', { style: { ...C.sub, marginLeft: 'auto' } }, cfg.enabled ? '开着' : '关着'),
+            right: h('span', { style: { ...C.sub, marginLeft: 'auto' } }, cur.enabled ? '开着' : '关着（保存后生效）'),
           },
           h(KV, {
             pairs: [
@@ -291,7 +315,8 @@ window.__ModuleLoader__.load({
               ['记着的会话', `${counts.agentsTracked ?? 0} 条`],
               ['认识的 provider', (status.providers ?? []).length ? `${(status.providers ?? []).length} 个` : '—'],
               ['熔断中', breakerText],
-              ['设置页覆盖', overrideKeys.length ? `${overrideKeys.length} 项（${overrideKeys.join('、')}）` : '没有（全按默认）'],
+              ['内容筛救援', rescueText],
+              ['设置页覆盖', overrideKeys.length ? `${overrideKeys.length} 项（${overrideKeys.map((k) => (overrides[k] === null ? `${k}=关闭` : k)).join('、')}）` : '没有（全按默认）'],
               ['状态目录', status.paths?.dataDir ?? '—'],
             ],
           }),
@@ -371,6 +396,9 @@ window.__ModuleLoader__.load({
               value: cur.ignoreCodes,
               onChange: (ev) => setField('ignoreCodes', ev.target.value),
             }),
+          ),
+          h('div', { style: { ...C.row, marginTop: 8 } },
+            h('label', null, h('input', { type: 'checkbox', checked: Boolean(cur.contentRescueEnabled), onChange: (ev) => setField('contentRescueEnabled', ev.target.checked) }), ' 内容筛（422）自动救援：剥旧图 → 换同模型备用源 → 兜底，然后替你发「继续」接着跑'),
           ),
           h('div', { style: { ...C.row, marginTop: 8 } },
             h('label', null, h('input', { type: 'checkbox', checked: Boolean(cur.imageOffloadEnabled), onChange: (ev) => setField('imageOffloadEnabled', ev.target.checked) }), ' 内容筛时剥旧图（422 救援第一步）'),
@@ -471,31 +499,77 @@ window.__ModuleLoader__.load({
               {
                 style: C.btn,
                 disabled: busy === 'config',
-                onClick: () =>
+                onClick: () => {
+                  /* 数字项校验（2026-12-09 修）：以前 `Number(x) || 0` 把空输入框/乱填
+                   * 都变成 0，而服务端 0 全部合法 —— 用户清空一个格子就等于静默关掉
+                   * 该项功能（最大切换次数=0、续写上限=0、字节预算=0 的语义还各不相同）。
+                   * 现在：空/非法就当场说清楚，并且一个键都不发（避免半截保存）。 */
+                  const intField = (label, value, min, max, { allowEmptyToZero = false } = {}) => {
+                    const s = String(value ?? '').trim()
+                    if (s === '') {
+                      if (allowEmptyToZero) return 0
+                      setSaveError(`${label}：不能空着（要 ${min}–${max} 的整数）`)
+                      return null
+                    }
+                    const n = Number(s)
+                    if (!Number.isFinite(n) || Math.floor(n) !== n || n < min || n > max) {
+                      setSaveError(`${label}：要 ${min}–${max} 的整数（现在填的是「${s}」）`)
+                      return null
+                    }
+                    return n
+                  }
+                  const maxSwitches = intField('一个回合最多切', cur.maxSwitches, 0, 50)
+                  if (maxSwitches === null) return
+                  const breakerMinutes = intField('熔断时长', cur.breakerMinutes, 0, 720)
+                  if (breakerMinutes === null) return
+                  const maxImages = intField('保留图片张数', cur.imageOffloadMaxImages, 0, 50)
+                  if (maxImages === null) return
+                  const maxBytesKB = intField('图片字节预算（KB）', cur.imageOffloadMaxBytesKB, 0, 65536)
+                  if (maxBytesKB === null) return
+                  const maxContinues = intField('连续续写上限', cur.autoContinueMax, 0, 20)
+                  if (maxContinues === null) return
+                  const promptText = String(cur.autoContinueText ?? '').trim()
+                  if (promptText === '') {
+                    setSaveError('续写指令：不能空着（清空会被服务端换回「继续」）')
+                    return
+                  }
                   void saveConfig({
                     enabled: Boolean(cur.enabled),
                     autoChain: Boolean(cur.autoChain),
-                    maxSwitches: Number(cur.maxSwitches) || 0,
-                    cooldownMinutes: Number(cur.cooldownMinutes) || 0,
-                    breakerMinutes: Number(cur.breakerMinutes) || 0,
+                    maxSwitches,
+                    breakerMinutes,
                     excludeProviders: [...(cur.excludeSet ?? [])],
                     ignoreCodes: String(cur.ignoreCodes ?? ''),
+                    contentRescue: {
+                      enabled: Boolean(cur.contentRescueEnabled),
+                    },
                     imageOffload: {
                       enabled: Boolean(cur.imageOffloadEnabled),
-                      maxImages: Number(cur.imageOffloadMaxImages) || 0,
-                      maxBytes: (Number(cur.imageOffloadMaxBytesKB) || 0) * 1024,
+                      maxImages,
+                      maxBytes: maxBytesKB * 1024,
                     },
                     autoContinue: {
                       enabled: Boolean(cur.autoContinueEnabled),
-                      maxContinues: Number(cur.autoContinueMax) || 0,
-                      promptText: String(cur.autoContinueText ?? '继续') || '继续',
+                      maxContinues,
+                      promptText,
                     },
                     chain: chainPayload,
-                  }),
+                  })
+                },
               },
               '保存',
             ),
             h('button', { style: C.btn, onClick: () => setForm(null) }, '还原'),
+            h(
+              'button',
+              {
+                style: C.btn,
+                disabled: busy === 'config',
+                title: '清空覆盖层，全部回落 cordis.patch.yml 里的默认配置',
+                onClick: () => void saveConfig({ reset: true }),
+              },
+              '全部回落默认',
+            ),
             h('span', { ...C.sub, marginLeft: 'auto' }, '保存写进数据目录的覆盖层，立刻生效，不用重启'),
           ),
         ),
