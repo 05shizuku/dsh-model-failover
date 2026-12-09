@@ -646,7 +646,7 @@ window.__ModuleLoader__.load({
               },
               '全部回落默认',
             ),
-            h('span', { ...C.sub, marginLeft: 'auto' }, '保存写进数据目录的覆盖层，立刻生效，不用重启'),
+            h('span', { style: { ...C.sub, marginLeft: 'auto' } }, '保存写进数据目录的覆盖层，立刻生效，不用重启'),
           ),
         ),
 

@@ -63,7 +63,7 @@ import {
 export const name = "dsh-model-failover";
 export const inject = ["llm", "webServer", "connection", "sessions", "sessionController", "agents"];
 
-const VERSION = "0.6.1"; /* v0.3.2: 补齐 client.js/locale/icon.svg/test 包资产（此前缺失导致 client-modules 组合失败、宿主启动被拖垮） */
+const VERSION = "0.6.2"; /* 0.6.2（2026-12-09 全量审查）：atomicWriteJson 退避改 async 真睡眠（原同步忙等钉死事件循环）；/status 会话表改展示最近活跃 20 条；/config 空 POST {} 不再空写覆盖层；client.js 保存按钮旁说明文字的 style 被展开成顶层 props（漏包 style:） */
 
 /** 永不切换的失败码：这些失败换模型救不了，或者不该由我们替用户做主。 */
 const DEFAULT_IGNORE_CODES = Object.freeze([
@@ -369,8 +369,11 @@ function readJsonSafe(file, dflt) {
     throw wrapped;
   }
 }
-/** 原子写：唯一临时名 + fsync + rename 失败退避重试（Windows 上 OneDrive/AV 会短暂占用目标）。 */
-function atomicWriteJson(file, obj) {
+/** 原子写：唯一临时名 + fsync + rename 失败退避重试（Windows 上 OneDrive/AV 会短暂占用目标）。
+ *  2026-12-09 审查改 async：退避原来是「同步忙等」（while 空转把整个宿主事件循环钉住
+ *  最多几百毫秒，拖住所有会话的流式输出与心跳）；两个调用点都在 /config 的 async
+ *  handler 里，改成 await 真睡眠——重试次数、兜底直写、抛错路径全部保留。 */
+async function atomicWriteJson(file, obj) {
   mkdirSync(dirname(file), { recursive: true });
   const body = JSON.stringify(obj, null, 2) + "\n";
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
@@ -409,10 +412,7 @@ function atomicWriteJson(file, obj) {
         }
       }
       const wait = 30 * (attempt + 1);
-      const until = Date.now() + wait;
-      while (Date.now() < until) {
-        /* 同步短退避：这个函数在 HTTP handler 里同步调用，不能 await */
-      }
+      await new Promise((resolve) => setTimeout(resolve, wait));
     }
   }
 }
@@ -1537,7 +1537,11 @@ export function apply(ctx, rawConfig = {}) {
 
   function agentRows() {
     const rows = [];
-    for (const [id, st] of agents) {
+    /* agents 是 LRU：delete+set 把最近活跃的挪到队尾。原来从头遍历 + 截 20，展示的
+     * 是「最久没动静」的 20 条——状态页「走着的会话」要的恰恰是反过来的那批
+     * （2026-12-09 全量审查抓的：活跃会话一多就被挤出展示窗）。 */
+    const latest = [...agents].slice(-20);
+    for (const [id, st] of latest.reverse()) {
       rows.push({
         id,
         sessionId: id,
@@ -1547,7 +1551,6 @@ export function apply(ctx, rawConfig = {}) {
         override: st.override ? `已选备选 ${routeLabel(st.override)}（重发即生效）` : null,
         switches: st.switches
       });
-      if (rows.length >= 20) break;
     }
     return rows;
   }
@@ -1662,15 +1665,26 @@ export function apply(ctx, rawConfig = {}) {
           }
           /* 回到补丁默认（设置页「全部还原」）：清空覆盖层文件内容，而不是逐键发 null
            * ——逐键发 null 时 contentFallback 的 null 语义是「关闭兜底」，两种意图会打架。 */
+          /* 2026-12-09 审查：空补丁 = 什么都没改——原实现会照写一遍覆盖层文件并记一条
+           * 「设置页改了配置」的误导日志。直接原样回当前状态，不碰盘。 */
+          if (Object.keys(patch).length === 0) {
+            return send(res, 200, {
+              ok: true,
+              accepted: [],
+              rejected: [],
+              effective: configToJson(getCfg(true)),
+              overrides: loadOverrides()
+            });
+          }
           if (patch.reset === true) {
-            atomicWriteJson(configFile, {});
+            await atomicWriteJson(configFile, {});
             getCfg(true);
             log("设置页清空了覆盖层（全部回落补丁默认）");
             return send(res, 200, { ok: true, accepted: ["reset"], rejected: [], effective: configToJson(getCfg(true)), overrides: {} });
           }
           const result = applyConfigPatch(loadOverrides(), patch);
           if (result.ok) {
-            atomicWriteJson(configFile, result.overrides);
+            await atomicWriteJson(configFile, result.overrides);
             getCfg(true); // 改完立刻重读，最多 2 秒缓存不算事
             log(`设置页改了配置：${result.accepted.join("、") || "（清了覆盖层）"}`);
           }

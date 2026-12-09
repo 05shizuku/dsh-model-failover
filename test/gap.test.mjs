@@ -10,7 +10,7 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, writeFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readdirSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apply, applyConfigPatch, configToJson, resolveConfig } from "../index.js";
@@ -498,4 +498,49 @@ test("readJsonSafe：BOM 照读，真损坏只备份一份且原件保留", asyn
   apply(ctx2, { dataDir: bad }); // 不许抛
   assert.equal(readdirSync(bad).filter((n) => n.includes(".bak")).length, 1, "只留一份备份");
   assert.equal(readdirSync(bad).includes("config.json"), true, "原件保留");
+});
+
+test("/status 会话表展示最近活跃的 20 条（新→旧）；空 POST {} 不改覆盖层（0.6.2 审查修）", async () => {
+  const routes = new Map();
+  const dir = tempDir();
+  const { ctx, hooks } = hostCtx({
+    services: {
+      connection: { requestRejection: () => null },
+      webServer: { register: (r) => (routes.set(r.path, r.handler), () => {}) },
+    },
+  });
+  apply(ctx, { dataDir: dir });
+  const mkRes = () => ({
+    code: 0, body: "", writableEnded: false, headersSent: false,
+    writeHead(c) { this.code = c; this.headersSent = true; },
+    end(b) { this.body = b ?? ""; this.writableEnded = true; },
+  });
+
+  // 记账 25 个会话（agent/request 的监听只做记录）；agents 是 LRU，最近活跃在队尾
+  for (let i = 1; i <= 25; i += 1) {
+    const payload = { agent: hostAgent(`s${String(i).padStart(2, "0")}`), turn: 1 };
+    for (const cb of hooks.get("agent/request") ?? []) await cb(payload, async () => ({ provider: "a", model: "m1" }));
+  }
+  const statusRes = mkRes();
+  await routes.get("/dsh-model-failover/status")({ method: "GET" }, statusRes);
+  assert.equal(statusRes.code, 200);
+  const ids = JSON.parse(statusRes.body).agents.map((a) => a.id);
+  assert.equal(ids.length, 20, "只展示 20 条");
+  assert.equal(ids[0], "s25", "最近活跃的排最前（原来从头遍历，展示的是最久没动静的那批）");
+  assert.equal(ids[19], "s06", "窗口里最老的也该是第 6 个，而不是第 1 个");
+
+  // 空 POST {}：什么都不改——原实现会照写一遍覆盖层文件并记一条「改了配置」的误导日志
+  const existedBefore = existsSync(join(dir, "config.json"));
+  const req = new EventEmitter();
+  req.method = "POST";
+  req.resume = () => {};
+  req.removeAllListeners = EventEmitter.prototype.removeAllListeners.bind(req);
+  const res = mkRes();
+  queueMicrotask(() => { req.emit("data", Buffer.from("{}")); req.emit("end"); });
+  await routes.get("/dsh-model-failover/config")(req, res);
+  assert.equal(res.code, 200, res.body);
+  const body = JSON.parse(res.body);
+  assert.equal(body.ok, true);
+  assert.deepEqual(body.accepted, [], "空补丁没有键被接受");
+  assert.equal(existsSync(join(dir, "config.json")), existedBefore, "空补丁不落盘");
 });
