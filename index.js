@@ -43,6 +43,14 @@
  * 设置页：client 半边挂在 设置 → 模型故障转移，数据走本插件挂的
  * /dsh-model-failover/*（同源 fetch）。webServer 没起来时插件照常跑，
  * 只是设置页读不到。
+ *
+ * 延迟探测（0.7.0）：对已配置的备选链/兜底逐条测延迟（call 模式发 maxTokens=1 的
+ * 最小真实请求测首响应，catalog 模式只测目录 RTT）；设置页「测延迟」按钮手动触发，
+ * latency.intervalMinutes > 0 时按间隔自动轮测；真实失败时若备选测量已过期，会先补测，再优先切到实测最快的健康候选。
+ *
+ * 延迟巡检自动切换（0.8.0，autoShift，默认关）：探测数据落地后评估在册会话——
+ * 只动「当前路线探测不通」的会话，切到实测最快且健康的备选；健康路线永不碰、
+ * 同会话有冷却、agent 非空闲跳过、一轮有总量上限。巡检节奏跟 latency.intervalMinutes。
  */
 
 import { join, dirname } from "node:path";
@@ -63,7 +71,7 @@ import {
 export const name = "dsh-model-failover";
 export const inject = ["llm", "webServer", "connection", "sessions", "sessionController", "agents"];
 
-const VERSION = "0.6.2"; /* 0.6.2（2026-12-09 全量审查）：atomicWriteJson 退避改 async 真睡眠（原同步忙等钉死事件循环）；/status 会话表改展示最近活跃 20 条；/config 空 POST {} 不再空写覆盖层；client.js 保存按钮旁说明文字的 style 被展开成顶层 props（漏包 style:） */
+const VERSION = "0.9.0"; /* 0.9.0：故障切换按近期实测延迟优先；探测超时定时器不再 unref，修复挂起 Promise 的测试/进程提前退出。0.8.0：延迟巡检自动切换（autoShift）——探测数据落地后评估：会话当前路线探测不通时自动切到实测最快且健康的备选；健康路线永不碰、同会话有冷却、agent 非空闲跳过、默认关闭。0.7.0：延迟探测（latency）——call 模式发 maxTokens=1 最小真实请求测首响应（默认），catalog 只测目录 RTT；设置页「测延迟」+ 自动轮测，/probe、/latency 接口。0.6.2（2026-12-09 全量审查）：atomicWriteJson 改 async 真睡眠；/status 会话表展示最近活跃 20 条；/config 空 POST {} 不空写覆盖层；client.js style 漏包修复 */
 
 /** 永不切换的失败码：这些失败换模型救不了，或者不该由我们替用户做主。 */
 const DEFAULT_IGNORE_CODES = Object.freeze([
@@ -245,6 +253,11 @@ function asRoute(v) {
 /** 内容审查失败时的兜底路由；显式配置 null 表示不兜底。 */
 const DEFAULT_CONTENT_FALLBACK = Object.freeze({ provider: "deepseek-account", model: "deepseek-flash" });
 
+/** 延迟探测的合法模式：call = 发 maxTokens=1 的最小真实请求测首响应（默认，模型粒度、
+ * 最贴近真实切换体验，但每条目标花一个 token）；catalog = 只测 listModels 目录 RTT
+ * （零 token 成本，但只有 provider 粒度，且可能撞上适配器自己的目录缓存而偏小）。 */
+const LATENCY_MODES = new Set(["call", "catalog"]);
+
 export function resolveConfig(raw = {}) {
   const chain = [];
   const seenChain = new Set(); // 手写补丁/覆盖层里的重复条目按首次出现去重
@@ -285,6 +298,26 @@ export function resolveConfig(raw = {}) {
       maxContinues: asCount(raw.autoContinue?.maxContinues, 3),
       promptText: (() => { const s = String(raw.autoContinue?.promptText ?? '').trim(); return s || '继续'; })()
     },
+    /* 0.7.0：延迟探测。enabled 只关「自动轮测」，手动按钮随时可用；timeoutMs 是单目标
+     * 探测硬顶（call 模式同时是AbortSignal 的超时）；mode 见 LATENCY_MODES；intervalMinutes
+     * 是自动轮测间隔（0 = 只手动测）。 */
+    latency: {
+      enabled: asBool(raw.latency?.enabled, false),
+      timeoutMs: (() => {
+        const n = Number(raw.latency?.timeoutMs);
+        return Number.isFinite(n) && n >= 1000 && n <= 60000 ? Math.floor(n) : 8000;
+      })(),
+      mode: LATENCY_MODES.has(raw.latency?.mode) ? raw.latency.mode : "call",
+      intervalMinutes: asCount(raw.latency?.intervalMinutes, 0)
+    },
+    /* 0.8.0：延迟巡检自动切换。只在「会话当前路线探测不通」时动手，切到实测最快且
+     * 健康的备选；健康路线永不碰（延迟高低不构成切换理由——那是用户手勾链顺序的
+     * 职权），同会话有冷却防乒乓，一轮有总量上限防雪崩。巡检节奏跟 latency.intervalMinutes。 */
+    autoShift: {
+      enabled: asBool(raw.autoShift?.enabled, false),
+      cooldownMinutes: asCount(raw.autoShift?.cooldownMinutes, 30),
+      maxPerRound: asCount(raw.autoShift?.maxPerRound, 3)
+    },
     chain,
     excludeProviders: new Set(asArray(raw.excludeProviders).filter((p) => typeof p === "string" && p)),
     ignoreCodes: new Set(
@@ -308,6 +341,8 @@ export function configToJson(cfg) {
     imageOffload: { ...cfg.imageOffload },
     contentRescue: { ...cfg.contentRescue },
     autoContinue: { ...cfg.autoContinue },
+    latency: { ...cfg.latency },
+    autoShift: { ...cfg.autoShift },
     chain: cfg.chain.map((c) => ({ ...c })),
     excludeProviders: [...cfg.excludeProviders],
     ignoreCodes: [...cfg.ignoreCodes]
@@ -423,7 +458,7 @@ function resolveDshHome() {
 
 /** 覆盖层允许出现的键（dataDir 只能写在补丁/环境里，不许从设置页改）。 */
 const OVERRIDE_KEYS = new Set([
-  "enabled", "autoChain", "maxSwitches", "cooldownMinutes", "breakerMinutes", "contentFallback", "imageOffload", "contentRescue", "autoContinue", "chain", "excludeProviders", "ignoreCodes"
+  "enabled", "autoChain", "maxSwitches", "cooldownMinutes", "breakerMinutes", "contentFallback", "imageOffload", "contentRescue", "autoContinue", "latency", "autoShift", "chain", "excludeProviders", "ignoreCodes"
 ]);
 
 function toStrList(v) {
@@ -561,6 +596,55 @@ export function applyConfigPatch(overrides, patch) {
       }
       const promptText = String(v.promptText === void 0 ? '继续' : v.promptText ?? '').trim() || '继续';
       out[key] = { enabled, maxContinues, promptText };
+    } else if (key === "latency") {
+      const v = value && typeof value === "object" && !Array.isArray(value) ? value : null;
+      if (!v) {
+        bump(key, "要 {enabled, timeoutMs, mode, intervalMinutes}");
+        continue;
+      }
+      const enabled = v.enabled === void 0 ? false : v.enabled;
+      if (typeof enabled !== "boolean") {
+        bump(key, "latency.enabled 要 true / false");
+        continue;
+      }
+      const timeoutMs = v.timeoutMs === void 0 ? 8000 : Number(v.timeoutMs);
+      if (!Number.isFinite(timeoutMs) || timeoutMs < 1000 || timeoutMs > 60000 || Math.floor(timeoutMs) !== timeoutMs) {
+        bump(key, "latency.timeoutMs 要 1000–60000 的整数（毫秒）");
+        continue;
+      }
+      const mode = v.mode === void 0 ? "call" : v.mode;
+      if (!LATENCY_MODES.has(mode)) {
+        bump(key, "latency.mode 要 call 或 catalog");
+        continue;
+      }
+      const intervalMinutes = v.intervalMinutes === void 0 ? 0 : Number(v.intervalMinutes);
+      if (!Number.isFinite(intervalMinutes) || intervalMinutes < 0 || intervalMinutes > 1440 || Math.floor(intervalMinutes) !== intervalMinutes) {
+        bump(key, "latency.intervalMinutes 要 0–1440 的整数（分钟）");
+        continue;
+      }
+      out[key] = { enabled, timeoutMs, mode, intervalMinutes };
+    } else if (key === "autoShift") {
+      const v = value && typeof value === "object" && !Array.isArray(value) ? value : null;
+      if (!v) {
+        bump(key, "要 {enabled, cooldownMinutes, maxPerRound}");
+        continue;
+      }
+      const enabled = v.enabled === void 0 ? false : v.enabled;
+      if (typeof enabled !== "boolean") {
+        bump(key, "autoShift.enabled 要 true / false");
+        continue;
+      }
+      const cooldownMinutes = v.cooldownMinutes === void 0 ? 30 : Number(v.cooldownMinutes);
+      if (!Number.isFinite(cooldownMinutes) || cooldownMinutes < 0 || cooldownMinutes > 1440 || Math.floor(cooldownMinutes) !== cooldownMinutes) {
+        bump(key, "autoShift.cooldownMinutes 要 0–1440 的整数（分钟）");
+        continue;
+      }
+      const maxPerRound = v.maxPerRound === void 0 ? 3 : Number(v.maxPerRound);
+      if (!Number.isFinite(maxPerRound) || maxPerRound < 0 || maxPerRound > 50 || Math.floor(maxPerRound) !== maxPerRound) {
+        bump(key, "autoShift.maxPerRound 要 0–50 的整数");
+        continue;
+      }
+      out[key] = { enabled, cooldownMinutes, maxPerRound };
     } else if (key === "chain") {
       if (!Array.isArray(value)) {
         bump(key, "要列表");
@@ -824,23 +908,48 @@ export function apply(ctx, rawConfig = {}) {
       }
       return true;
     };
-    for (const cand of cfg.chain) {
+    /* 有近期探测数据时，失败切换优先选择实测健康且 TTFB 最低的路线；
+     * 没测过/数据过期时保留用户手动配置的链顺序。失败探测结果排在未知项后，
+     * 但不永久封杀（真实请求仍可验证恢复）。 */
+    const freshnessMs = 30 * 60_000;
+    const latencyRank = (cand) => {
+      const row = latencyRows?.get(`${cand.provider}\u0000${cand.model ?? ""}`);
+      if (!row || !row.at || Date.now() - Date.parse(row.at) > freshnessMs) return { rank: 1, ms: Number.MAX_SAFE_INTEGER };
+      if (row.ok === true && Number.isFinite(row.ms)) return { rank: 0, ms: row.ms };
+      return { rank: 2, ms: Number.MAX_SAFE_INTEGER };
+    };
+    const chainCandidates = [];
+    for (let i = 0; i < cfg.chain.length; i += 1) {
+      const cand = cfg.chain[i];
       if (cand.provider === from.provider && cand.model === from.model) continue;
       if (sameModelOnly && cand.model !== from.model) continue;
       if (!eligible(cand, "chain")) continue;
-      return { ...cand, why: "chain" };
+      const latency = latencyRank(cand);
+      chainCandidates.push({ ...cand, why: "chain", _latencyRank: latency.rank, _latencyMs: latency.ms, _order: i });
+    }
+    chainCandidates.sort((a, b) => a._latencyRank - b._latencyRank || a._latencyMs - b._latencyMs || a._order - b._order);
+    if (chainCandidates.length) {
+      const { _latencyRank, _latencyMs, _order, ...chosen } = chainCandidates[0];
+      return chosen;
     }
     if (cfg.autoChain) {
       /* 目录并行拉取（2026-12-05 审查建议）：逐 provider 串行 await 会让一个慢端点
        * 拖住整个救援瀑布——先并行把所有目录要回来再按序挑。 */
       const providers = knownProviders().filter((p) => p !== from.provider && !cfg.excludeProviders.has(p));
       const modelLists = await Promise.all(providers.map((p) => providerModels(p)));
+      const sameModelCandidates = [];
       for (let i = 0; i < providers.length; i++) {
         const { ok, ids } = modelLists[i];
         if (!ok || !from.model || !ids.includes(from.model)) continue;
         const cand = { provider: providers[i], model: from.model };
         if (!eligible(cand, "same-model")) continue;
-        return { ...cand, why: "same-model" };
+        const latency = latencyRank(cand);
+        sameModelCandidates.push({ ...cand, why: "same-model", _latencyRank: latency.rank, _latencyMs: latency.ms, _order: i });
+      }
+      sameModelCandidates.sort((a, b) => a._latencyRank - b._latencyRank || a._latencyMs - b._latencyMs || a._order - b._order);
+      if (sameModelCandidates.length) {
+        const { _latencyRank, _latencyMs, _order, ...chosen } = sameModelCandidates[0];
+        return chosen;
       }
     }
     if (breakerFallback) {
@@ -945,6 +1054,22 @@ export function apply(ctx, rawConfig = {}) {
       if (st.switches >= cfg.maxSwitches) {
         log(`${routeLabel(from)} 失败（${code}），本回合已切换 ${st.switches} 次（上限 ${cfg.maxSwitches}），不再切换`);
         return downstream;
+      }
+      /* 故障发生时补齐缺失/过期的备选延迟数据，再作选择。探测仅覆盖用户明确配置的
+       * chain/兜底，不扫描全 provider；每条 call 探测最多 1 token。新鲜数据复用 30 分钟，
+       * 避免每次失败都产生探测成本。若另一个会话正在探测，则使用现有缓存与链顺序。 */
+      const now = Date.now();
+      const configuredLatencyTargets = [...cfg.chain, ...(cfg.contentFallback ? [cfg.contentFallback] : [])];
+      const needsLatencyRefresh = configuredLatencyTargets.some((entry) => {
+        const row = latencyRows.get(`${entry.provider}\u0000${entry.model ?? ""}`);
+        return !row || !row.at || now - Date.parse(row.at) > 30 * 60_000;
+      });
+      if (needsLatencyRefresh && !latencyRunning && configuredLatencyTargets.length) {
+        try {
+          await runLatencyProbe("failover");
+        } catch (probeError) {
+          warn(`故障切换前延迟探测失败，回退配置顺序：${probeError?.message ?? probeError}`);
+        }
       }
       const cand = await pickCandidate(st, from, cfg);
       const chosen = cand && routeKey(cand) === routeKey(from) ? undefined : cand;
@@ -1577,6 +1702,314 @@ export function apply(ctx, rawConfig = {}) {
     return alive.slice(0, 10);
   }
 
+  // ---------------------------------------------------------------- 延迟探测（0.7.0）
+  /* 对「已配置的模型」逐条测延迟，给「该把哪条备选放在链前面」提供数据：
+   *  - 目标 = 配置链 + 内容筛兜底（去重）；两者都空且 autoChain 开着时，
+   *    退而求其次测每个认识的 provider 的目录（catalog 目标，无模型粒度）。
+   *  - call 模式（默认）发 maxTokens=1 的最小真实请求，取「第一个流 chunk」的耗时
+   *    （TTFB）：整条链路（认证 → 模型校验 → 上游推理起流）都走了一遍，链路任何一环
+   *    坏了都直接反映为探测失败——这正是故障转移要的信号。每条目标成本约 1 个 token。
+   *  - catalog 模式只测 listModels 的 RTT：零 token 成本，但只有 provider 粒度，
+   *    且可能撞上适配器自己的目录缓存而偏小（仅供「这条线还通着」参考）。
+   *  - 探测结果参与失败后的候选排序：30 分钟内健康结果按 TTFB 从低到高优先；
+   *    没有新鲜数据时保留用户配置顺序。主动巡检仍只切当前路线探测不通的会话。 */
+  const latencyRows = new Map(); // `${provider}\u0000${model ?? ""}` -> { provider, model, mode, ok, ms, error, at }
+  let latencyRunning = false;
+  let latencyLastRun = null;
+  let latencyLastAutoAt = 0;
+  /* 巡检自动切换（0.8.0）：每会话冷却 + 上一轮巡检时间（/status 展示用） */
+  const shiftCooldowns = new Map(); // sessionId -> { at, to }
+  let lastAutoShiftAt = null;
+
+  /** 探测目标列表：链在前（按配置顺序）、兜底垫底，按 provider+model 去重。 */
+  function latencyTargets(cfg) {
+    const out = [];
+    const seen = new Set();
+    const push = (provider, model) => {
+      if (typeof provider !== "string" || !provider) return;
+      const key = `${provider}\u0000${model ?? ""}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ provider, model: typeof model === "string" && model ? model : null });
+    };
+    for (const c of cfg.chain) push(c.provider, c.model);
+    if (cfg.contentFallback) push(cfg.contentFallback.provider, cfg.contentFallback.model);
+    if (out.length === 0 && cfg.autoChain) {
+      for (const p of knownProviders()) push(p, null);
+    }
+    /* 巡检自动切换（0.8.0）开着时，把在册会话的当前路线也纳入探测——会话可能踩在
+     * 一条既不在链里也不是兜底的路线上（用户手动选的/历史遗留），不测它就永远发现
+     * 不了「正踩在死路上」这个核心场景。 */
+    if (cfg.autoShift?.enabled) {
+      for (const st of agents.values()) {
+        const r = st.currentRoute ?? st.baseRoute;
+        if (r?.provider && r?.model) push(r.provider, r.model);
+      }
+    }
+    return out;
+  }
+
+  /** call 模式：maxTokens=1 的最小真实请求，第一个 chunk（或流干净结束）即停表。
+   *  任何一步失败（认证/模型不存在/上游报错/超时）都算探测失败，把原因带回去。 */
+  async function probeCallTarget(target, timeoutMs) {
+    const ac = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { ac.abort(); } catch { /* ignore */ }
+    }, timeoutMs);
+    /* 请求级超时必须保持事件循环存活，直到 abort 让迭代器收敛；unref 会导致
+     * CLI/测试进程在 Promise 仍 pending 时提前退出，外层硬顶也无法补救。 */
+    try {
+      const stream = ctx.llm.stream({
+        provider: target.provider,
+        model: target.model,
+        messages: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+        maxTokens: 1,
+        signal: ac.signal,
+      });
+      const t0 = Date.now();
+      for await (const chunk of stream) {
+        /* finish error/aborted 是流内终局（422 那类也会走这里）——不算通 */
+        if (chunk?.type === "finish" && chunk.reason?.kind === "error") {
+          const f = chunk.reason.failure;
+          return { ok: false, error: `上游报错（${f?.code ?? "?"}）：${String(f?.message ?? "unknown").slice(0, 200)}` };
+        }
+        if (chunk?.type === "finish" && chunk.reason?.kind === "aborted") {
+          return { ok: false, error: "请求被中止" };
+        }
+        return { ok: true, ms: Date.now() - t0 };
+      }
+      /* 流干净地结束、一个 chunk 都没有：链路本身通了（空响应是另一回事） */
+      return { ok: true, ms: Date.now() - t0 };
+    } catch (err) {
+      if (timedOut || ac.signal.aborted) return { ok: false, error: `超时（>${timeoutMs}ms 没等到首响应）` };
+      return { ok: false, error: String(err?.message ?? err).slice(0, 200) };
+    } finally {
+      clearTimeout(timer);
+      /* 停表成功后也不让这条流继续挂着：1 token 的请求本就该立刻收尾，
+       * 兜底 abort 只影响已被我们丢弃的迭代器（正常路径 return 时迭代器已关闭）。 */
+      try { ac.abort(); } catch { /* ignore */ }
+    }
+  }
+
+  /** catalog 模式：直调宿主 listModels（绕开插件自己的目录缓存，也不污染它），
+   *  测的就是「现在问一遍这个 provider 的目录要多久」。 */
+  async function probeCatalogTarget(provider) {
+    const t0 = Date.now();
+    try {
+      await ctx.llm.listModels(provider);
+      return { ok: true, ms: Date.now() - t0 };
+    } catch (err) {
+      return { ok: false, error: String(err?.message ?? err).slice(0, 200) };
+    }
+  }
+
+  /** 单目标探测 + 外层硬超时兜底：适配器/中间件不接 signal 时（宿主 selectModel 有过
+   *  这种先例）也不能把整轮探测钉死。 */
+  async function probeOne(target, latencyCfg) {
+    const timeoutMs = latencyCfg.timeoutMs;
+    const work = target.model
+      ? latencyCfg.mode === "catalog"
+        ? probeCatalogTarget(target.provider)
+        : probeCallTarget(target, timeoutMs)
+      : probeCatalogTarget(target.provider); // 没有模型粒度的目标（autoChain 兜底目录）只能测 catalog
+    let timer;
+    const guard = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ ok: false, error: `超时（>${timeoutMs}ms 没返回，硬顶兜底）` }), timeoutMs + 1500);
+      /* 同上：这是完成当前探测 Promise 的兜底定时器，不能 unref。 */
+    });
+    const result = await Promise.race([work, guard]);
+    clearTimeout(timer);
+    return result;
+  }
+
+  /**
+   * 延迟巡检自动切换（0.8.0）：探测一轮落地后评估每个在册会话。
+   * 铁律（缺一不可，这是「自动巡检」不变成「乒乓机」的护栏）：
+   *  - 只动**当前路线探测不通**的会话；健康的路线延迟再高也不碰（那是用户手勾链
+   *    顺序的职权，延迟抖动更不该成为切换理由）；
+   *  - 目的地只从「本轮实测健康」的候选里挑最快的（excludeProviders / 熔断照旧生效，
+   *    没有模型粒度的 catalog 目标不进目的地）；没有健康候选就留给失败驱动的老路；
+   *  - 同一会话两次自动切换最少隔 cooldownMinutes 分钟；agent 非空闲（回合在跑）跳过
+   *    ——回合中途写持久选择会和 llm-retry/救援链打架；
+   *  - 一轮最多切 maxPerRound 个会话（上游大面积故障时不搞雪崩式连切）；
+   *  - 目的地实测快是「事后可解释」的：切了谁、为什么、多快，全进日志与 recent。
+   */
+  async function maybeAutoShift(rows) {
+    const cfg = getCfg();
+    if (disposed || cfg.autoShift?.enabled !== true) return;
+    const byKey = new Map(rows.map((r) => [`${r.provider}\u0000${r.model ?? ""}`, r]));
+    const agentsSvc = safeGet("agents");
+    const sessionsSvc = safeGet("sessions");
+    const now = Date.now();
+    let shifted = 0;
+    const skipped = { healthy: 0, running: 0, cooldown: 0, unmeasured: 0 };
+    /* agents 是 LRU（队尾最活跃）：倒序遍历 = 先照顾用户正在用的会话 */
+    for (const [id, st] of [...agents].reverse()) {
+      if (shifted >= (cfg.autoShift.maxPerRound ?? 3)) break;
+      const cd = shiftCooldowns.get(id);
+      if (cd && now - cd.at < (cfg.autoShift.cooldownMinutes ?? 30) * 60_000) {
+        skipped.cooldown += 1;
+        continue;
+      }
+      const agent = agentsSvc && typeof agentsSvc.get === "function" ? agentsSvc.get(id) : null;
+      const agentStatus = agent?.status;
+      if (typeof agentStatus === "string" && agentStatus !== "idle") {
+        skipped.running += 1;
+        continue;
+      }
+      /* 归因以「真的发出去的那次请求」为准（request/header 落过盘），内存意图做兜底 */
+      const headerCfg = (() => {
+        try {
+          const s = sessionsSvc && typeof sessionsSvc.get === "function" ? sessionsSvc.get(id) : null;
+          return typeof s?.requestHeader === "function" ? s.requestHeader()?.config : undefined;
+        } catch {
+          return undefined;
+        }
+      })();
+      const from = headerCfg?.provider
+        ? { provider: headerCfg.provider, model: headerCfg.model }
+        : (st.currentRoute ?? st.baseRoute);
+      if (!from?.provider || !from?.model) {
+        skipped.unmeasured += 1;
+        continue;
+      }
+      const cur = byKey.get(`${from.provider}\u0000${from.model}`);
+      if (!cur) {
+        skipped.unmeasured += 1;
+        continue;
+      }
+      if (cur.ok) {
+        skipped.healthy += 1;
+        continue;
+      }
+      const chosen = rows
+        .filter((r) => r.ok && r.model && !(r.provider === from.provider && r.model === from.model))
+        .filter((r) => !cfg.excludeProviders.has(r.provider))
+        .filter((r) => {
+          const bk = breakers.get(pairKey(r.provider, r.model));
+          return !bk || now >= bk.until;
+        })
+        .sort((a, b) => (a.ms ?? Number.MAX_SAFE_INTEGER) - (b.ms ?? Number.MAX_SAFE_INTEGER))[0];
+      if (!chosen) {
+        skipped.healthy += 1;
+        continue;
+      }
+      const result = await selectRoute(id, agent, { provider: chosen.provider, model: chosen.model });
+      if (disposed) return;
+      if (!result.ok) {
+        warn(`延迟巡检：会话 ${String(id).slice(-8)}… 想切 ${routeLabel(chosen)} 没切成（${result.why}）`);
+        continue;
+      }
+      const actual = result.selected ?? chosen;
+      st.tried = new Set([routeKey(from)]);
+      st.currentRoute = { provider: actual.provider, model: actual.model };
+      st.override = { provider: actual.provider, model: actual.model, since: Date.now() };
+      shiftCooldowns.set(id, { at: now, to: routeLabel(actual) });
+      if (shiftCooldowns.size > 400) {
+        const oldest = shiftCooldowns.keys().next().value;
+        if (oldest !== undefined) shiftCooldowns.delete(oldest);
+      }
+      shifted += 1;
+      switchesTotal += 1;
+      recent.unshift({
+        at: latencyLastRun ?? new Date().toISOString(),
+        from: routeLabel(from),
+        to: routeLabel(actual),
+        code: "LATENCY_PROBE",
+        status: null,
+        why: `延迟巡检（${routeLabel(chosen)} ${chosen.ms ?? "?"}ms）`
+      });
+      if (recent.length > 30) recent.length = 30;
+      warn(
+        `延迟巡检：会话 ${String(id).slice(-8)}… 的 ${routeLabel(from)} 探测不通（${cur.error ?? "?"}），` +
+          `已自动切到实测最快的 ${routeLabel(actual)}（${chosen.ms ?? "?"}ms；冷却 ${cfg.autoShift.cooldownMinutes ?? 30} 分钟）`
+      );
+    }
+    lastAutoShiftAt = new Date().toISOString();
+    if (shifted > 0 || skipped.cooldown > 0 || skipped.running > 0) {
+      log(
+        `延迟巡检评估：切了 ${shifted} 个会话（健康不动 ${skipped.healthy}、回合中跳过 ${skipped.running}、` +
+          `冷却中 ${skipped.cooldown}、测不到 ${skipped.unmeasured}）`
+      );
+    }
+  }
+
+  /** 跑一轮：全部目标并发探测，结果写进 latencyRows（ok 的在前按 ms 排，见 latencyStatus）。
+   *  返回是否真的跑了一轮（上一轮还在跑时返回 false，按钮上能看到提示）。 */
+  async function runLatencyProbe(trigger = "manual") {
+    if (latencyRunning) return false;
+    const cfg = getCfg();
+    const targets = latencyTargets(cfg);
+    latencyRunning = true;
+    latencyLastRun = new Date().toISOString();
+    try {
+      await Promise.all(
+        targets.map(async (target) => {
+          const r = await probeOne(target, cfg.latency);
+          latencyRows.set(`${target.provider}\u0000${target.model ?? ""}`, {
+            provider: target.provider,
+            model: target.model,
+            mode: target.model ? cfg.latency.mode : "catalog",
+            ok: r.ok === true,
+            ms: r.ok === true ? r.ms : null,
+            error: r.ok === true ? null : String(r.error ?? "失败"),
+            at: latencyLastRun
+          });
+        })
+      );
+    } finally {
+      latencyRunning = false;
+    }
+    let rows = latencyStatus().rows;
+    /* 探测数据刚落地、最新鲜的时刻做一次巡检评估（autoShift 开着才真正动手） */
+    try {
+      await maybeAutoShift(rows);
+    } catch (err) {
+      warn(`延迟巡检自动切换失败：${err?.message ?? err}`);
+    }
+    rows = latencyStatus().rows;
+    const fastest = rows.find((r) => r.ok);
+    const failed = rows.filter((r) => !r.ok).length;
+    log(
+      `延迟探测完成（${trigger === "auto" ? "自动轮测" : "手动"}，${rows.length} 条目标，${failed} 条失败）` +
+        (fastest ? `；最快 ${fastest.ms}ms（${routeLabel(fastest)}）` : "")
+    );
+    return true;
+  }
+
+  /** 给 buildStatus / 接口用的状态视图：ok 的按 ms 升序在前，失败的按名字排后面。 */
+  function latencyStatus() {
+    const rows = [...latencyRows.values()].sort((a, b) => {
+      if (a.ok !== b.ok) return a.ok ? -1 : 1;
+      const av = a.ms ?? Number.MAX_SAFE_INTEGER;
+      const bv = b.ms ?? Number.MAX_SAFE_INTEGER;
+      return av - bv || String(a.provider).localeCompare(String(b.provider)) || String(a.model ?? "").localeCompare(String(b.model ?? ""));
+    });
+    return { running: latencyRunning, lastRun: latencyLastRun, rows };
+  }
+
+  /* 自动轮测：60s 心跳检查（intervalMinutes 改动无需重装定时器，下一拍自然按新值算）；
+   * latency.enabled 与 autoShift.enabled 任一开着、且 intervalMinutes>0 才跑——巡检
+   * 自动切换跟着同一套探测节奏走（要每 5 分钟巡检就把 intervalMinutes 设 5）。
+   * unref：宿主退出时不被它拖住。 */
+  const latencyHeartbeat = setInterval(() => {
+    if (disposed) return;
+    let cfg;
+    try {
+      cfg = getCfg();
+    } catch {
+      return; // 覆盖层损坏时按上一次成功的走都拿不到就跳过这一拍
+    }
+    if ((!cfg.latency.enabled && cfg.autoShift?.enabled !== true) || !cfg.latency.intervalMinutes) return;
+    if (Date.now() - latencyLastAutoAt < cfg.latency.intervalMinutes * 60_000) return;
+    latencyLastAutoAt = Date.now();
+    runLatencyProbe("auto").catch((err) => warn(`延迟探测失败：${err?.message ?? err}`));
+  }, 60_000);
+  if (typeof latencyHeartbeat?.unref === "function") latencyHeartbeat.unref();
+  ctx.effect(() => () => clearInterval(latencyHeartbeat), "dsh-model-failover: latency heartbeat");
+
   function buildStatus() {
     const cfg = getCfg(false); // 5 秒轮询的展示读：走 2 秒 TTL 缓存，别每拍读两次盘
     return {
@@ -1606,6 +2039,14 @@ export function apply(ctx, rawConfig = {}) {
         }))
       },
       providers: knownProviders(),
+      latency: latencyStatus(),
+      autoShift: {
+        enabled: cfg.autoShift?.enabled === true,
+        cooldownMinutes: cfg.autoShift?.cooldownMinutes ?? 30,
+        maxPerRound: cfg.autoShift?.maxPerRound ?? 3,
+        lastRun: lastAutoShiftAt,
+        cooldowns: [...shiftCooldowns.entries()].map(([sessionId, rec]) => ({ sessionId, at: rec.at, to: rec.to }))
+      },
       paths: { dataDir, configFile },
       logs: logLines.slice(-12)
     };
@@ -1637,6 +2078,33 @@ export function apply(ctx, rawConfig = {}) {
             })
           );
           return send(res, 200, { ok: true, providers: rows });
+        },
+      ],
+      [
+        "/latency",
+        async (req, res) => {
+          if (req.method !== "GET") return send(res, 405, { ok: false, error: "只接受 GET" });
+          return send(res, 200, { ok: true, latency: latencyStatus(), config: configToJson(getCfg()).latency });
+        },
+      ],
+      [
+        "/probe",
+        async (req, res) => {
+          if (req.method !== "POST") return send(res, 405, { ok: false, error: "只接受 POST" }, { allow: "POST" });
+          let started;
+          try {
+            started = await runLatencyProbe("manual");
+          } catch (err) {
+            warn(`手动延迟探测失败：${err?.message ?? err}`);
+            return send(res, 200, { ok: false, error: String(err?.message ?? err), latency: latencyStatus() });
+          }
+          return send(res, 200, {
+            ok: true,
+            started,
+            note: started ? null : "上一轮探测还在跑，先等它出结果（卡片状态是「测着呢…」）",
+            latency: latencyStatus(),
+            config: configToJson(getCfg()).latency,
+          });
         },
       ],
       [

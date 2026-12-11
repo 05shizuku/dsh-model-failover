@@ -26,25 +26,27 @@ window.__ModuleLoader__.load({
     const NAMES = { nav: '模型故障转移' }
 
     const C = {
-      wrap: { display: 'flex', flexDirection: 'column', gap: 12, padding: '4px 0 24px' },
-      h2: { margin: '0', fontSize: 15, fontWeight: 600 },
+      wrap: { display: 'flex', flexDirection: 'column', gap: 14, padding: '6px 0 28px' },
+      h2: { margin: '0', fontSize: 16, fontWeight: 700, letterSpacing: '-.01em' },
       sub: { margin: 0, fontSize: 12, opacity: 0.65, lineHeight: 1.6 },
       card: {
         border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.22))',
-        borderRadius: 8,
-        padding: '10px 12px',
+        borderRadius: 12,
+        padding: '14px 16px',
+        background: 'var(--dsw-alias-bg-l1, rgba(127,127,127,.035))',
+        boxShadow: '0 1px 2px rgba(0,0,0,.035)',
         display: 'flex',
         flexDirection: 'column',
         gap: 8,
       },
-      cardTitle: { fontSize: 13, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8 },
+      cardTitle: { fontSize: 13, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8, paddingBottom: 2 },
       kv: { display: 'grid', gridTemplateColumns: '104px 1fr', gap: '4px 10px', fontSize: 12, alignItems: 'baseline' },
       k: { opacity: 0.6 },
       row: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' },
       input: {
         background: 'var(--dsw-alias-bg-l2, rgba(127,127,127,.08))',
         border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.22))',
-        borderRadius: 6,
+        borderRadius: 8,
         color: 'var(--dsw-alias-label-primary, inherit)',
         fontSize: 12,
         padding: '4px 8px',
@@ -65,7 +67,7 @@ window.__ModuleLoader__.load({
       btn: {
         fontSize: 12,
         padding: '4px 10px',
-        borderRadius: 6,
+        borderRadius: 8,
         border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.28))',
         background: 'var(--dsw-alias-bg-l2, rgba(127,127,127,.08))',
         color: 'var(--dsw-alias-label-primary, inherit)',
@@ -247,6 +249,31 @@ window.__ModuleLoader__.load({
         [load, busy],
       )
 
+      /* 手动测一轮延迟：POST /probe（宿主端 await 全部目标出结果才回，最长约
+       * latency.timeoutMs + 1.5s；fetch 兜底 30s）。结果写进 /status 的 latency，
+       * 这里只负责触发 + 把摘要提示打出来。 */
+      const runProbe = useCallback(async () => {
+        if (busy === 'probe') return
+        setBusy('probe')
+        setNotice('')
+        setSaveError('')
+        try {
+          const r = await fetch(API + '/probe', {
+            method: 'POST',
+            headers: { accept: 'application/json' },
+            signal: AbortSignal.timeout(30000),
+          })
+          const j = await r.json().catch(() => ({}))
+          if (j.ok) setNotice(j.note || '测完了，看「模型延迟」卡片（通的按快→慢排）')
+          else setSaveError(`探测失败：${j.error ?? '宿主没给原因'}`)
+          await load()
+        } catch (err) {
+          setSaveError(String(err?.message ?? err))
+        } finally {
+          setBusy('')
+        }
+      }, [load, busy])
+
       if (!status) {
         return h(
           'div',
@@ -272,6 +299,13 @@ window.__ModuleLoader__.load({
         autoContinueEnabled: cfg.autoContinue?.enabled !== false,
         autoContinueMax: cfg.autoContinue?.maxContinues ?? 3,
         autoContinueText: cfg.autoContinue?.promptText ?? '继续',
+        latencyEnabled: cfg.latency?.enabled === true,
+        latencyMode: cfg.latency?.mode === 'catalog' ? 'catalog' : 'call',
+        latencyTimeoutMs: cfg.latency?.timeoutMs ?? 8000,
+        latencyIntervalMin: cfg.latency?.intervalMinutes ?? 0,
+        autoShiftEnabled: cfg.autoShift?.enabled === true,
+        autoShiftCooldownMin: cfg.autoShift?.cooldownMinutes ?? 30,
+        autoShiftMaxPerRound: cfg.autoShift?.maxPerRound ?? 3,
       }
       const setField = (key, value) => setForm({ ...cur, [key]: value })
       const recent = status.recent ?? []
@@ -292,6 +326,25 @@ window.__ModuleLoader__.load({
               .map((r) => `${String(r.sessionId).slice(-8)}（第 ${r.count} 次${r.lastTo ? ` · ${r.lastTo}` : ''}${r.lastWhy ? ` · ${r.lastWhy}` : ''}）`)
               .join('、')}${rescueChains.length > 2 ? ' 等' : ''}`
           : '开着，当前没有在救的会话'
+      const latency = status.latency ?? { running: false, lastRun: null, rows: [] }
+      const latencyRowsAll = latency.rows ?? []
+      const latencyOkCount = latencyRowsAll.filter((r) => r.ok).length
+      const fastest = latencyRowsAll.find((r) => r.ok)
+      const latencyText = latency.running
+        ? '测着呢…'
+        : latencyRowsAll.length
+          ? `${latencyOkCount}/${latencyRowsAll.length} 条通 · 最快 ${
+              fastest ? `${fastest.ms}ms（${fastest.provider}${fastest.model ? `/${fastest.model}` : ''}）` : '—'
+            } · ${fmtWhen(latency.lastRun)}`
+          : '还没测过（点下面卡片的「测延迟」）'
+      const autoShift = status.autoShift ?? { enabled: false, cooldowns: [], lastRun: null }
+      const autoShiftText = !autoShift.enabled
+        ? '关着'
+        : (autoShift.cooldowns ?? []).length
+          ? `开着 · ${autoShift.cooldowns.length} 个会话在冷却 · 上次巡检 ${fmtWhen(autoShift.lastRun)}`
+          : autoShift.lastRun
+            ? `开着 · 上次巡检 ${fmtWhen(autoShift.lastRun)}（没有要切的会话）`
+            : '开着，等第一轮探测'
 
       const dirRows = dir.rows ?? []
       const dirKeys = new Set()
@@ -358,6 +411,8 @@ window.__ModuleLoader__.load({
               ['认识的 provider', (status.providers ?? []).length ? `${(status.providers ?? []).length} 个` : '—'],
               ['熔断中', breakerText],
               ['内容筛救援', rescueText],
+              ['模型延迟', latencyText],
+              ['延迟巡检', autoShiftText],
               ['设置页覆盖', overrideKeys.length ? `${overrideKeys.length} 项（${overrideKeys.map((k) => (overrides[k] === null ? `${k}=关闭` : k)).join('、')}）` : '没有（全按默认）'],
               ['状态目录', status.paths?.dataDir ?? '—'],
             ],
@@ -408,7 +463,57 @@ window.__ModuleLoader__.load({
 
         h(
           Card,
+          {
+            title: '模型延迟',
+            right: h(
+              'button',
+              {
+                type: 'button',
+                style: { ...C.btn, marginLeft: 'auto' },
+                disabled: busy === 'probe' || Boolean(latency.running),
+                title: '对已配置的备选链与内容兜底各测一次延迟（真实请求模式每条约花 1 个 token）',
+                onClick: () => void runProbe(),
+              },
+              busy === 'probe' || latency.running ? '测着呢…' : '测延迟',
+            ),
+          },
+          latencyRowsAll.length === 0
+            ? h(
+                'div',
+                { style: C.sub },
+                '还没测过。点「测延迟」对已配置的备选链（勾选顺序）和内容兜底逐条测延迟：真实请求模式发 maxTokens=1 的最小请求测首响应，链路任何一环坏了都会直接显示为失败——哪条快、哪条通，调链顺序心里有数。',
+              )
+            : h(
+                'div',
+                { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                latencyRowsAll.map((r) =>
+                  h(
+                    'div',
+                    { key: `${r.provider}\u0000${r.model ?? ''}`, style: C.entry },
+                    h(
+                      'div',
+                      { style: { ...C.row, justifyContent: 'space-between' } },
+                      h('div', { style: C.mono }, `${r.provider}${r.model ? `/${r.model}` : '（整个 provider 的目录）'}`),
+                      r.ok
+                        ? h('span', { style: C.ok }, `${r.ms} ms`)
+                        : h('span', { style: C.err }, '失败'),
+                    ),
+                    h(
+                      'div',
+                      { style: C.sub },
+                      `${r.mode === 'catalog' ? '目录 RTT' : '真实请求首响应'} · ${fmtWhen(r.at)}${r.ok ? '' : ` · ${r.error ?? '失败'}`}`,
+                    ),
+                  ),
+                ),
+              ),
+        ),
+
+        h(
+          Card,
           { title: '配置' },
+          h('div', { style: { padding: '10px 12px', borderRadius: 9, background: 'var(--dsw-alias-bg-l2, rgba(127,127,127,.07))', fontSize: 12, lineHeight: 1.65 } },
+            '自动故障处理：请求失败后，若备选模型没有 30 分钟内的延迟数据，会先自动探测已配置的备选，再优先切换到实测最快且健康的模型。真实请求探测每个模型约消耗 1 个 token；健康的当前模型不会仅因速度慢而被主动切走。'
+          ),
           h(
             'div',
             { style: C.row },
@@ -465,6 +570,41 @@ window.__ModuleLoader__.load({
             h('span', { style: C.sub }, '次；续写指令'),
             h('input', { style: { ...C.input, minWidth: 120 }, value: cur.autoContinueText, onChange: (ev) => setField('autoContinueText', ev.target.value) }),
             h('span', { style: C.sub }, '（正常完成即清零计数）'),
+          ),
+          h('div', { style: { ...C.row, marginTop: 8 } },
+            h('label', null, h('input', { type: 'checkbox', checked: Boolean(cur.latencyEnabled), onChange: (ev) => setField('latencyEnabled', ev.target.checked) }), ' 定时延迟轮测（失败时也会自动补测过期数据；这里控制后台定时刷新）'),
+          ),
+          h(
+            'div',
+            { style: C.row },
+            h('span', { style: C.sub }, '探测方式'),
+            h(
+              'select',
+              { style: { ...C.input, minWidth: 300 }, value: cur.latencyMode, onChange: (ev) => setField('latencyMode', ev.target.value) },
+              h('option', { value: 'call' }, '真实请求（maxTokens=1 测首响应；模型粒度，每条约 1 token）'),
+              h('option', { value: 'catalog' }, '只测目录（零成本；只有 provider 粒度，可能偏小）'),
+            ),
+          ),
+          h(
+            'div',
+            { style: C.row },
+            h('span', { style: C.sub }, '单条超时'),
+            h('input', { style: { ...C.input, minWidth: 72 }, type: 'number', min: 1000, max: 60000, value: cur.latencyTimeoutMs, onChange: (ev) => setField('latencyTimeoutMs', ev.target.value) }),
+            h('span', { style: C.sub }, '毫秒；自动轮测间隔'),
+            h('input', { style: { ...C.input, minWidth: 56 }, type: 'number', min: 0, max: 1440, value: cur.latencyIntervalMin, onChange: (ev) => setField('latencyIntervalMin', ev.target.value) }),
+            h('span', { style: C.sub }, '分钟（0 = 只手动点「测延迟」）'),
+          ),
+          h('div', { style: { ...C.row, marginTop: 8 } },
+            h('label', null, h('input', { type: 'checkbox', checked: Boolean(cur.autoShiftEnabled), onChange: (ev) => setField('autoShiftEnabled', ev.target.checked) }), ' 延迟巡检自动切换：跟着上面的轮测间隔跑（要每 5 分钟巡检就把间隔设 5）；只动「当前路线探测不通」的会话，切到实测最快且健康的备选——健康的路线延迟再高也不碰'),
+          ),
+          h(
+            'div',
+            { style: C.row },
+            h('span', { style: C.sub }, '同一会话两次自动切换最少隔'),
+            h('input', { style: { ...C.input, minWidth: 56 }, type: 'number', min: 0, max: 1440, value: cur.autoShiftCooldownMin, onChange: (ev) => setField('autoShiftCooldownMin', ev.target.value) }),
+            h('span', { style: C.sub }, '分钟；一轮探测最多切'),
+            h('input', { style: { ...C.input, minWidth: 56 }, type: 'number', min: 0, max: 50, value: cur.autoShiftMaxPerRound, onChange: (ev) => setField('autoShiftMaxPerRound', ev.target.value) }),
+            h('span', { style: C.sub }, '个会话（上游大面积挂时不雪崩连切）'),
           ),
           h(
             'div',
@@ -603,6 +743,14 @@ window.__ModuleLoader__.load({
                   if (maxBytesKB === null) return
                   const maxContinues = intField('连续续写上限', cur.autoContinueMax, 0, 20)
                   if (maxContinues === null) return
+                  const latencyTimeoutMs = intField('单条探测超时（毫秒）', cur.latencyTimeoutMs, 1000, 60000)
+                  if (latencyTimeoutMs === null) return
+                  const latencyIntervalMin = intField('自动轮测间隔（分钟）', cur.latencyIntervalMin, 0, 1440)
+                  if (latencyIntervalMin === null) return
+                  const autoShiftCooldownMin = intField('巡检切换冷却（分钟）', cur.autoShiftCooldownMin, 0, 1440)
+                  if (autoShiftCooldownMin === null) return
+                  const autoShiftMaxPerRound = intField('一轮巡检最多切（个会话）', cur.autoShiftMaxPerRound, 0, 50)
+                  if (autoShiftMaxPerRound === null) return
                   const promptText = String(cur.autoContinueText ?? '').trim()
                   if (promptText === '') {
                     setNotice('')
@@ -628,6 +776,17 @@ window.__ModuleLoader__.load({
                       enabled: Boolean(cur.autoContinueEnabled),
                       maxContinues,
                       promptText,
+                    },
+                    latency: {
+                      enabled: Boolean(cur.latencyEnabled),
+                      timeoutMs: latencyTimeoutMs,
+                      mode: cur.latencyMode === 'catalog' ? 'catalog' : 'call',
+                      intervalMinutes: latencyIntervalMin,
+                    },
+                    autoShift: {
+                      enabled: Boolean(cur.autoShiftEnabled),
+                      cooldownMinutes: autoShiftCooldownMin,
+                      maxPerRound: autoShiftMaxPerRound,
                     },
                     chain: chainPayload,
                   })

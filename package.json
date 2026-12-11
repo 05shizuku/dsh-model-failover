@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-failover",
-  "version": "0.6.2",
+  "version": "0.9.0",
   "private": true,
   "type": "module",
   "description": "模型请求失败后自动切换到备选 provider/model 重试（与 dsh-llm-retry 协作，跨回合熔断），设置页可改配置",

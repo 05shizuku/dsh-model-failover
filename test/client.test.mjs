@@ -133,6 +133,12 @@ const STATUS = {
   },
   autoContinue: { enabled: true, maxContinues: 3, promptText: "继续", actives: [] },
   providers: ["a", "b"],
+  latency: {
+    running: false,
+    lastRun: new Date().toISOString(),
+    rows: [{ provider: "a", model: "m1", mode: "call", ok: true, ms: 320, error: null, at: new Date().toISOString() }],
+  },
+  autoShift: { enabled: true, cooldownMinutes: 30, maxPerRound: 3, lastRun: null, cooldowns: [] },
   paths: { dataDir: "C:\\tmp", configFile: "C:\\tmp\\config.json" },
   logs: ["[00:00:00] info 挂上了"],
 };
@@ -178,7 +184,7 @@ test("client.js：BodySection 能完整渲染一次（TDZ / undefined 属性类�
   assert.equal(previews.length, 0, "没勾选任何链项时不该出现上下移按钮");
 });
 
-test("client.js：点「保存」真的发出 10 个键（含 contentRescue），且不带死键", async () => {
+test("client.js：点「保存」真的发出 12 个键（含 contentRescue/latency/autoShift），且不带死键", async () => {
   const posted = [];
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
@@ -199,9 +205,11 @@ test("client.js：点「保存」真的发出 10 个键（含 contentRescue）�
     assert.equal(posted.length, 1, "发了一次 POST");
     assert.deepEqual(
       Object.keys(posted[0]).sort(),
-      ["autoChain", "autoContinue", "breakerMinutes", "chain", "contentRescue", "enabled", "excludeProviders", "ignoreCodes", "imageOffload", "maxSwitches"],
+      ["autoChain", "autoContinue", "autoShift", "breakerMinutes", "chain", "contentRescue", "enabled", "excludeProviders", "ignoreCodes", "imageOffload", "latency", "maxSwitches"],
       "payload 键集合（cooldownMinutes / contentFallback 由覆盖层与 patch 管，故意不发）",
     );
+    assert.deepEqual(posted[0].latency, { enabled: false, timeoutMs: 8000, mode: "call", intervalMinutes: 0 });
+    assert.deepEqual(posted[0].autoShift, { enabled: false, cooldownMinutes: 30, maxPerRound: 3 });
     assert.deepEqual(posted[0].contentRescue, { enabled: true });
     assert.deepEqual(posted[0].imageOffload, { enabled: true, maxImages: 4, maxBytes: 524288 });
   } finally {
@@ -267,7 +275,7 @@ test("client.js：effective 的每个顶层键要么进 payload、要么明确�
   const effective = configToJson(resolveConfig({}));
   const inPayload = new Set([
     "enabled", "autoChain", "maxSwitches", "breakerMinutes", "excludeProviders",
-    "ignoreCodes", "contentRescue", "imageOffload", "autoContinue", "chain",
+    "ignoreCodes", "contentRescue", "imageOffload", "autoContinue", "latency", "autoShift", "chain",
   ]);
   const managedElsewhere = new Set([
     "cooldownMinutes", // 0.3.x 遗留，已无行为读取（只在 patch/旧覆盖层里兼容保留）

@@ -1088,3 +1088,395 @@ test("子代理（subagent origin）会话的截断不自动续写（父代理�
   await flush()
   assert.equal(controller.prompts.length, 1, "主会话照常续写")
 })
+
+/* ---------------------------------------------------------------- 延迟探测（0.7.0） */
+
+/** 带 webServer/connection 的 fakeCtx：路由被收进 Map（与 /models 用例同款）。 */
+function routeCtx(extra = {}) {
+  const routes = new Map();
+  const base = fakeCtx({
+    ...extra,
+    services: {
+      connection: { requestRejection: () => null },
+      webServer: {
+        register: (r) => {
+          routes.set(r.path, r.handler);
+          return () => {};
+        },
+      },
+      ...(extra.services ?? {}),
+    },
+  });
+  return { ...base, routes };
+}
+
+function fakeRes() {
+  return {
+    writableEnded: false,
+    code: 0,
+    body: "",
+    writeHead(code) {
+      this.code = code;
+    },
+    end(body) {
+      this.body = body ?? "";
+      this.writableEnded = true;
+    },
+  };
+}
+
+test("resolveConfig：latency 默认值与非法值回落", () => {
+  assert.deepEqual(resolveConfig().latency, { enabled: false, timeoutMs: 8000, mode: "call", intervalMinutes: 0 });
+  const cfg = resolveConfig({ latency: { enabled: true, timeoutMs: 99, mode: "nope", intervalMinutes: -3 } });
+  assert.equal(cfg.latency.enabled, true);
+  assert.equal(cfg.latency.timeoutMs, 8000, "超范围 timeoutMs 回默认");
+  assert.equal(cfg.latency.mode, "call", "非法 mode 回默认");
+  assert.equal(cfg.latency.intervalMinutes, 0, "负间隔回默认");
+});
+
+test("applyConfigPatch：latency 校验（整键拒绝、null 回落）", () => {
+  const ok = applyConfigPatch({}, { latency: { enabled: true, timeoutMs: 5000, mode: "catalog", intervalMinutes: 30 } });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.overrides.latency, { enabled: true, timeoutMs: 5000, mode: "catalog", intervalMinutes: 30 });
+  const bad = applyConfigPatch({}, { latency: { timeoutMs: 5000, mode: "nope", intervalMinutes: 30 } });
+  assert.equal(bad.ok, false, "非法 mode 整键拒绝（一个都不写）");
+  assert.deepEqual(bad.rejected, [{ key: "latency", why: "latency.mode 要 call 或 catalog" }]);
+  assert.equal("latency" in bad.overrides, false);
+  const reset = applyConfigPatch({ latency: { enabled: true, timeoutMs: 5000, mode: "call", intervalMinutes: 1 } }, { latency: null });
+  assert.equal(reset.ok, true);
+  assert.equal("latency" in reset.overrides, false, "null = 删键回落默认");
+});
+
+test("延迟探测 /probe：真实请求取首个 chunk 停表；/status 带 latency 形状", async () => {
+  const streams = [];
+  const { ctx, routes } = routeCtx({ providers: ["a"] });
+  ctx.llm.stream = async function* (opts) {
+    streams.push(opts);
+    await sleep(15);
+    yield { type: "text-delta", index: 0, text: "ok" };
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "a", model: "m1" }],
+    contentFallback: null,
+    latency: { enabled: false, timeoutMs: 5000, mode: "call", intervalMinutes: 0 },
+  });
+
+  const res = fakeRes();
+  await routes.get("/dsh-model-failover/probe")({ method: "POST" }, res);
+  assert.equal(res.code, 200);
+  const j = JSON.parse(res.body);
+  assert.equal(j.ok, true);
+  assert.equal(j.started, true);
+  const row = j.latency.rows[0];
+  assert.equal(row.provider, "a");
+  assert.equal(row.model, "m1");
+  assert.equal(row.ok, true);
+  assert.ok(Number.isFinite(row.ms) && row.ms >= 0, "首响应毫秒数");
+  assert.equal(row.mode, "call");
+  assert.equal(streams.length, 1, "一条目标一个探测请求");
+  assert.equal(streams[0].maxTokens, 1, "探测请求 maxTokens=1（成本压到最低）");
+  assert.equal(streams[0].model, "m1");
+
+  const statusRes = fakeRes();
+  await routes.get("/dsh-model-failover/status")({ method: "GET" }, statusRes);
+  const st = JSON.parse(statusRes.body);
+  assert.equal(st.latency.running, false, "跑完就不在 running");
+  assert.ok(st.latency.lastRun, "lastRun 有值");
+  assert.equal(st.latency.rows[0].ok, true);
+});
+
+test("失败切换：有新鲜探测结果时优先切到实测延迟最低的健康备选", async () => {
+  resetAgents();
+  const { ctx, hooks, routes } = routeCtx({ providers: ["primary", "slow", "fast"] });
+  ctx.llm.stream = async function* (opts) {
+    await sleep(opts.provider === "slow" ? 35 : 3);
+    yield { type: "text-delta", index: 0, text: "ok" };
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+  const agent = fakeAgent("latency-pick");
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [
+      { provider: "slow", model: "m1" },
+      { provider: "fast", model: "m2" },
+    ],
+    contentFallback: null,
+    latency: { enabled: false, timeoutMs: 5000, mode: "call", intervalMinutes: 0 },
+  });
+  const request = hooks.get("agent/request")[0];
+  await request({ agent, turn: 1, step: 1 }, async () => ({ provider: "primary", model: "m0" }));
+  const requestError = hooks.get("agent/request-error")[0];
+  await requestError({ agent, turn: 1, step: 1, provider: "primary", failure: { code: "SERVER", status: 500, message: "offline" } }, async () => undefined);
+  assert.deepEqual(agent.selects, [{ provider: "fast", model: "m2" }], "报错时先自动探测，再选延迟最低的健康模型");
+});
+
+test("延迟探测：流内 finish error 算失败并带出原因（不假装是通的）", async () => {
+  const { ctx, routes } = routeCtx({ providers: ["a"] });
+  ctx.llm.stream = async function* () {
+    yield { type: "finish", reason: { kind: "error", failure: { code: "PI_AI_ERROR", message: "422: rejected by content safety screening" } } };
+  };
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "a", model: "m1" }],
+    contentFallback: null,
+    latency: { enabled: false, timeoutMs: 5000, mode: "call", intervalMinutes: 0 },
+  });
+  const res = fakeRes();
+  await routes.get("/dsh-model-failover/probe")({ method: "POST" }, res);
+  const j = JSON.parse(res.body);
+  const row = j.latency.rows[0];
+  assert.equal(row.ok, false);
+  assert.ok(/PI_AI_ERROR/.test(row.error), "错误里带上游失败码");
+  assert.ok(/content safety/.test(row.error), "错误里带上游消息");
+  assert.equal(row.ms, null, "失败行没有毫秒数");
+});
+
+test("延迟探测：链与兜底都空 + autoChain 开 → 逐 provider 测目录（catalog，不发真实请求）", async () => {
+  const { ctx, routes } = routeCtx({ providers: ["a", "b"], models: { a: ["m1"] } });
+  let streamCalled = 0;
+  ctx.llm.stream = () => {
+    streamCalled += 1;
+    return (async function* () {});
+  };
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [],
+    contentFallback: null,
+    autoChain: true,
+    latency: { enabled: false, timeoutMs: 5000, mode: "call", intervalMinutes: 0 },
+  });
+  const res = fakeRes();
+  await routes.get("/dsh-model-failover/probe")({ method: "POST" }, res);
+  const j = JSON.parse(res.body);
+  assert.equal(j.latency.rows.length, 2, "a、b 各一条目录目标");
+  for (const row of j.latency.rows) {
+    assert.equal(row.model, null);
+    assert.equal(row.mode, "catalog", "没有模型粒度的目标只能测目录");
+    assert.equal(row.ok, true);
+  }
+  const a = j.latency.rows.find((r) => r.provider === "a");
+  const b = j.latency.rows.find((r) => r.provider === "b");
+  assert.ok(a.ms <= b.ms + 5, "通的目录按快慢排序（a 列出了模型，b 也通）");
+  assert.equal(streamCalled, 0, "catalog 目标绝不发真实推理请求");
+});
+
+test("延迟探测：挂死的流走硬顶超时；期间再点不重复跑（started=false）", async () => {
+  const { ctx, routes } = routeCtx({ providers: ["a"] });
+  /* 永不产出也永不结束的流（适配器不接 signal 的最坏情形）：靠外层硬顶兜底收场 */
+  ctx.llm.stream = () => ({
+    [Symbol.asyncIterator]() {
+      return { next: () => new Promise(() => {}) };
+    },
+  });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "a", model: "m1" }],
+    contentFallback: null,
+    latency: { enabled: false, timeoutMs: 1000, mode: "call", intervalMinutes: 0 },
+  });
+  const probe = routes.get("/dsh-model-failover/probe");
+  const res1 = fakeRes();
+  const p1 = probe({ method: "POST" }, res1);
+  await flush();
+  const res2 = fakeRes();
+  await probe({ method: "POST" }, res2);
+  const j2 = JSON.parse(res2.body);
+  assert.equal(j2.started, false, "上一轮还在跑：不再并发开第二轮");
+  assert.ok(j2.note, "给按钮一个能看见的解释");
+  await p1;
+  const j1 = JSON.parse(res1.body);
+  assert.equal(j1.ok, true);
+  const row = j1.latency.rows[0];
+  assert.equal(row.ok, false);
+  assert.ok(/硬顶兜底/.test(row.error), `挂死流按外层硬顶收场（实际：${row.error}）`);
+});
+
+test("延迟探测接口形状：GET /latency 只读；GET /probe 405", async () => {
+  const { ctx, routes } = routeCtx({ providers: ["a"] });
+  apply(ctx, { dataDir: tempDir(), chain: [], contentFallback: null, autoChain: false });
+  const res = fakeRes();
+  await routes.get("/dsh-model-failover/latency")({ method: "GET" }, res);
+  assert.equal(res.code, 200);
+  const j = JSON.parse(res.body);
+  assert.equal(j.ok, true);
+  assert.deepEqual(j.latency, { running: false, lastRun: null, rows: [] }, "没测过时是干净的空状态");
+  assert.deepEqual(j.config, { enabled: false, timeoutMs: 8000, mode: "call", intervalMinutes: 0 }, "顺带回当前生效的 latency 配置");
+  const res405 = fakeRes();
+  await routes.get("/dsh-model-failover/probe")({ method: "GET" }, res405);
+  assert.equal(res405.code, 405, "探测只接受 POST");
+});
+
+/* ---------------------------------------------------------------- 延迟巡检自动切换（0.8.0） */
+
+/** 按 provider 分流的假流：a 必死（流内 finish error），b 12ms、c 70ms 活；记录每次调用。 */
+function streamSpy() {
+  const calls = [];
+  const fn = async function* (opts) {
+    calls.push({ ...opts });
+    if (opts.provider === "a") {
+      yield { type: "finish", reason: { kind: "error", failure: { code: "TIMEOUT", message: "upstream timeout" } } };
+      return;
+    }
+    await sleep(opts.provider === "b" ? 12 : 70);
+    yield { type: "text-delta", index: 0, text: "pong" };
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+/** 巡检用例公共装置：会话 s1 通过 agent/request 记账把 currentRoute 钉在指定路由上。 */
+function shiftFixture({ chain, autoShift, excludeProviders = [], route = { provider: "a", model: "mDead" }, agentStatus } = {}) {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  if (agentStatus) agent.status = agentStatus;
+  const stream = streamSpy();
+  const { ctx, hooks, routes } = routeCtx({ services: { agents: { get: (id) => (id === "s1" ? agent : null) } } });
+  ctx.llm.stream = stream;
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain,
+    contentFallback: null,
+    autoChain: false,
+    autoShift,
+    latency: { enabled: false, timeoutMs: 5000, mode: "call", intervalMinutes: 0 },
+    ...(excludeProviders.length ? { excludeProviders } : {}),
+  });
+  const setRoute = async (to, turn = 1) => {
+    await hooks.get("agent/request")[0]({ agent, turn, step: 1 }, async () => ({ ...to }));
+  };
+  const probe = async () => {
+    const res = fakeRes();
+    await routes.get("/dsh-model-failover/probe")({ method: "POST" }, res);
+    return JSON.parse(res.body);
+  };
+  const status = async () => {
+    const res = fakeRes();
+    await routes.get("/dsh-model-failover/status")({ method: "GET" }, res);
+    return JSON.parse(res.body);
+  };
+  return { agent, stream, setRoute, probe, status };
+}
+
+test("延迟巡检：会话踩在死路上 → 自动切到实测最快的健康备选（不是链首）", async () => {
+  const { agent, stream, setRoute, probe, status } = shiftFixture({
+    chain: [{ provider: "b", model: "m2" }, { provider: "c", model: "m3" }],
+    autoShift: { enabled: true, cooldownMinutes: 30, maxPerRound: 5 },
+  });
+  await setRoute({ provider: "a", model: "mDead" });
+  const j = await probe();
+
+  assert.equal(agent.selects.length, 1, "切了一次");
+  assert.deepEqual(agent.selects[0], { provider: "b", model: "m2" }, "切到实测最快的 b（12ms）——链首语义在这里让位给实测延迟");
+  assert.ok(j.latency.rows.some((r) => r.provider === "a" && r.model === "mDead"), "会话当前路线被纳入探测目标（否则死路永远测不到）");
+  assert.ok(stream.calls.every((c) => c.maxTokens === 1), "探测请求保持 maxTokens=1");
+  const st = await status();
+  assert.equal(st.autoShift.enabled, true);
+  assert.equal(st.autoShift.cooldowns.length, 1, "冷却登记");
+  assert.equal(st.recent[0].from, "a/mDead");
+  assert.match(st.recent[0].why, /延迟巡检/, "切换记录可归因");
+});
+
+test("延迟巡检：健康路线延迟再高也不碰（延迟不是切换理由）", async () => {
+  const { agent, setRoute, probe } = shiftFixture({
+    chain: [{ provider: "b", model: "m2" }, { provider: "c", model: "m3" }],
+    autoShift: { enabled: true, cooldownMinutes: 30, maxPerRound: 5 },
+  });
+  await setRoute({ provider: "c", model: "m3" }); // c 探测是通的（70ms，慢但活）
+  await probe();
+  assert.equal(agent.selects.length, 0, "健康的当前路线不许动——否则每 5 分钟乒乓一次");
+});
+
+test("延迟巡检：冷却期内不重复切", async () => {
+  const { agent, setRoute, probe } = shiftFixture({
+    chain: [{ provider: "b", model: "m2" }],
+    autoShift: { enabled: true, cooldownMinutes: 30, maxPerRound: 5 },
+  });
+  await setRoute({ provider: "a", model: "mDead" });
+  await probe();
+  assert.equal(agent.selects.length, 1);
+  await setRoute({ provider: "a", model: "mDead" }, 2); // 又被弄回死路
+  await probe();
+  assert.equal(agent.selects.length, 1, "30 分钟冷却内第二次探测不再切（防乒乓）");
+});
+
+test("延迟巡检：agent 回合中（非 idle）跳过，不中途写持久选择", async () => {
+  const { agent, setRoute, probe } = shiftFixture({
+    chain: [{ provider: "b", model: "m2" }],
+    autoShift: { enabled: true, cooldownMinutes: 30, maxPerRound: 5 },
+    agentStatus: "running",
+  });
+  await setRoute({ provider: "a", model: "mDead" });
+  await probe();
+  assert.equal(agent.selects.length, 0, "回合中途写选择会和 llm-retry/救援链打架");
+});
+
+test("延迟巡检：maxPerRound 上限——上游大面积挂时不雪崩连切", async () => {
+  resetAgents();
+  const a1 = fakeAgent("s1");
+  const a2 = fakeAgent("s2");
+  const stream = streamSpy();
+  const { ctx, hooks, routes } = routeCtx({ services: { agents: { get: (id) => (id === "s1" ? a1 : id === "s2" ? a2 : null) } } });
+  ctx.llm.stream = stream;
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "b", model: "m2" }],
+    contentFallback: null,
+    autoChain: false,
+    autoShift: { enabled: true, cooldownMinutes: 30, maxPerRound: 1 },
+    latency: { enabled: false, timeoutMs: 5000, mode: "call", intervalMinutes: 0 },
+  });
+  const req = hooks.get("agent/request")[0];
+  await req({ agent: a1, turn: 1, step: 1 }, async () => ({ provider: "a", model: "mDead" }));
+  await req({ agent: a2, turn: 1, step: 1 }, async () => ({ provider: "a", model: "mDead" }));
+  const res = fakeRes();
+  await routes.get("/dsh-model-failover/probe")({ method: "POST" }, res);
+  assert.equal(a1.selects.length + a2.selects.length, 1, "两个死会话只切了一个（LRU 倒序先照顾最新的）");
+});
+
+test("延迟巡检：excludeProviders 挡住唯一健康候选时不硬切", async () => {
+  const { agent, setRoute, probe } = shiftFixture({
+    chain: [{ provider: "b", model: "m2" }],
+    autoShift: { enabled: true, cooldownMinutes: 30, maxPerRound: 5 },
+    excludeProviders: ["b"],
+  });
+  await setRoute({ provider: "a", model: "mDead" });
+  await probe();
+  assert.equal(agent.selects.length, 0, "用户排除的 provider 不进巡检目的地，留给失败驱动的老路");
+});
+
+test("延迟巡检：总闸关着时啥也不动，会话路线也不进探测目标", async () => {
+  const { agent, stream, setRoute, probe } = shiftFixture({
+    chain: [{ provider: "b", model: "m2" }],
+    autoShift: {}, // 缺省 = enabled false（默认关）
+  });
+  await setRoute({ provider: "a", model: "mDead" });
+  const j = await probe();
+  assert.equal(agent.selects.length, 0, "默认关：一次都不切");
+  assert.ok(!stream.calls.some((c) => c.provider === "a" && c.model === "mDead"), "会话路线不进探测目标（没开巡检就别多测）");
+  assert.ok(j.latency.rows.every((r) => r.provider === "b"), "只测配置链");
+});
+
+test("resolveConfig：autoShift 默认与非法值回落", () => {
+  assert.deepEqual(resolveConfig().autoShift, { enabled: false, cooldownMinutes: 30, maxPerRound: 3 }, "默认关");
+  const cfg = resolveConfig({ autoShift: { enabled: true, cooldownMinutes: -5, maxPerRound: 999 } });
+  assert.equal(cfg.autoShift.enabled, true);
+  assert.equal(cfg.autoShift.cooldownMinutes, 30, "负冷却回默认");
+  assert.equal(cfg.autoShift.maxPerRound, 999, "resolveConfig 对正数宽松（与 maxSwitches 同款约定），上限由设置页 applyConfigPatch 把关");
+});
+
+test("applyConfigPatch：autoShift 校验（整键拒绝、null 回落）", () => {
+  const ok = applyConfigPatch({}, { autoShift: { enabled: true, cooldownMinutes: 15, maxPerRound: 2 } });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.overrides.autoShift, { enabled: true, cooldownMinutes: 15, maxPerRound: 2 });
+  const bad = applyConfigPatch({}, { autoShift: { enabled: "yes" } });
+  assert.equal(bad.ok, false);
+  assert.deepEqual(bad.rejected, [{ key: "autoShift", why: "autoShift.enabled 要 true / false" }]);
+  const cap = applyConfigPatch({}, { autoShift: { enabled: true, cooldownMinutes: 1441, maxPerRound: 51 } });
+  assert.equal(cap.ok, false, "设置页输入超上限整键拒绝");
+  assert.deepEqual(cap.rejected, [{ key: "autoShift", why: "autoShift.cooldownMinutes 要 0–1440 的整数（分钟）" }]);
+  const reset = applyConfigPatch({ autoShift: { enabled: true, cooldownMinutes: 15, maxPerRound: 2 } }, { autoShift: null });
+  assert.equal(reset.ok, true);
+  assert.equal("autoShift" in reset.overrides, false, "null = 删键回落默认（默认是关）");
+});
