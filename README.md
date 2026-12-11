@@ -115,6 +115,15 @@ NVIDIA NIM 等上游的 content safety screening（`422: input rejected by conte
 > 驻留时间/切换优势阈值：失败驱动切换必须立即生效（驻留会伤救火），性能型切换由 `autoShift.cooldownMinutes`（默认 30 分钟）兜底——重写驻留机制在当前调度结构里没有额外收益，故未引入。
 ## 候选怎么选
 
+## 0.13.0：普通失败自动续跑（429 不再需要手动重发）
+
+普通失败（429/超时/账户额度）后：`request-error` 在 step 级已把会话切到备选，`turn/end` 落完**自动代发「继续」**把回合接上——用户看到的从「本轮运行失败 + 手动点继续」变成「模型自己换 key 接着跑」。
+
+- 护栏：只对可恢复失败（rpm/tpm/account/concurrency/server/timeout）；没切过路由（无备选）不代发；新路由在 429 冷却里不代发；同会话连续失败救援上限 **min(maxContinues, 3)**；子代理会话不代发（父代理已消费结果）。
+- 与 422 救援共用同一套 queueContinue 通道；跟随 `autoContinue.enabled` 总闸。
+- 单测 92 条全绿（新增：切后自动代发、无备选不代发、连续上限 3 次、子代理不代发）。
+
+
 1. `chain` 里显式配的 `[{provider, model}]`，按顺序，同一条不重复用；
 2. `autoChain`：用 `ctx.llm.listProviders()` + `ctx.llm.listModels()` 找「**别的 provider 也有同一个模型**」的路线（目录缓存 10 分钟，**每个目录请求 3 秒超时**，拉取并行化，失败结果缓存 1 分钟）。**内容筛救援只挑同模型的备源**（`sameModelOnly`），普通失败同模型优先、链上其他模型兜底。
 

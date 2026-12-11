@@ -71,7 +71,7 @@ import {
 export const name = "dsh-model-failover";
 export const inject = ["llm", "webServer", "connection", "sessions", "sessionController", "agents"];
 
-const VERSION = "0.12.0"; /* 0.11.0：阶梯熔断（2min→10min→1h→1天，成功一次清零）+ 429 冷却中不代发「继续」+ 巡检把限流中的路由也当坏路线。0.10.0：请求节流——llm/stream 入口滑动窗口 RPM 限流（默认 40 次/60 秒），窗口满排队等滑出再发；0.9.1：429 限流感知 + 双切修复。0.9.0：延迟优先候选。0.8.0：延迟巡检自动切换。0.7.0：延迟探测。0.6.2：async 原子写 / 会话表 20 条 / 空 POST 不落盘 */
+const VERSION = "0.13.0"; /* 0.11.0：阶梯熔断（2min→10min→1h→1天，成功一次清零）+ 429 冷却中不代发「继续」+ 巡检把限流中的路由也当坏路线。0.10.0：请求节流——llm/stream 入口滑动窗口 RPM 限流（默认 40 次/60 秒），窗口满排队等滑出再发；0.9.1：429 限流感知 + 双切修复。0.9.0：延迟优先候选。0.8.0：延迟巡检自动切换。0.7.0：延迟探测。0.6.2：async 原子写 / 会话表 20 条 / 空 POST 不落盘 */
 
 /** 失败分类 → 冷却矩阵（0.12.0）。不同 kind 的可操作语义完全不同：
  *  - rpm：分钟窗口调用数超限，短冷却，切到别的 key 有活路；
@@ -1507,6 +1507,61 @@ export function apply(ctx, rawConfig = {}) {
     pendingRescueTimers.clear();
   }, "dsh-model-failover: rescue timers");
 
+  /* 0.13.0：普通失败后的自动续跑。request-error 在 step 级已经切好路由（st.override），
+   * turn/end 落完后替用户代发「继续」——不再需要手动重发。护栏：
+   *  - 只对可恢复失败类型（rpm/tpm/account/concurrency/server/timeout）；
+   *  - 没切过（无 override）不代发——没有备选，代发也是原地撞墙；
+   *  - 新路由在 429 冷却里不代发；
+   *  - 同一会话连续失败救援上限 min(maxContinues, 3)，防循环；
+   *  - 子代理会话不代发（父代理已消费结果，续写错位）。 */
+  const failoverContinues = new Map(); // sessionId -> { turn, count }
+
+  function scheduleFailureContinue(session, turn, failure, cfg) {
+    if (disposed) return;
+    if (cfg.autoContinue?.enabled === false) return;
+    if (session?.header?.origin === "subagent") return;
+    const { kind } = classifyFailure(failure);
+    if (!["rpm", "tpm", "account", "concurrency", "server", "timeout"].includes(kind)) return;
+    const sessionId = session?.id;
+    if (!sessionId) return;
+    const agentsSvc = safeGet("agents");
+    const agent = agentsSvc && typeof agentsSvc.get === "function" ? agentsSvc.get(sessionId) : null;
+    const st = stateFor(agent?.id ?? sessionId, turn);
+    if (!st.override) {
+      log(`会话 ${String(sessionId).slice(0, 14)}… ${kind} 失败，但没有可切的路由，不自动续跑`);
+      return;
+    }
+    if (routeRateCooling(st.override.provider, st.override.model)) {
+      log(`会话 ${String(sessionId).slice(0, 14)}… 失败后已切到 ${routeLabel(st.override)}，但新路由在 429 冷却里，不自动续跑`);
+      return;
+    }
+    const rec = failoverContinues.get(sessionId) ?? { turn: undefined, count: 0 };
+    if (rec.turn === turn) return; // 同一回合重放防护
+    const maxContinues = Math.min(cfg.autoContinue?.maxContinues ?? 3, 3);
+    if (rec.count >= maxContinues) {
+      failoverContinues.set(sessionId, rec);
+      warn(`会话 ${String(sessionId).slice(0, 14)}… 连续失败救援已达 ${rec.count} 次（上限 ${maxContinues}），停止自动续跑`);
+      return;
+    }
+    rec.turn = turn;
+    rec.count += 1;
+    failoverContinues.set(sessionId, rec);
+    capMap(failoverContinues, 200);
+    /* turn/end 是在 loop 的 finally 里 append 的：等一拍再代发（与 422 救援同款）。 */
+    const timer = setTimeout(() => {
+      pendingRescueTimers.delete(timer);
+      if (disposed) return;
+      const text = cfg.autoContinue?.promptText ?? "继续";
+      warn(
+        `会话 ${String(sessionId).slice(0, 14)}… ${kind} 失败，已切到 ${routeLabel(st.override)}，自动代发「继续」接着跑（${rec.count}/${maxContinues}）`
+      );
+      queueContinue(sessionId, `failover-${turn}-${rec.count}`, text, () => {
+        rec.count = Math.max(0, rec.count - 1);
+      });
+    }, 0);
+    pendingRescueTimers.add(timer);
+  }
+
   /** 往会话里递一条「继续」（与输入框同一条路）；返回是否递出。
    *
    * 签名以宿主为准（2026-12-09 复核 `dsh-api-session-controller:3217-3229`）：
@@ -1785,6 +1840,9 @@ export function apply(ctx, rawConfig = {}) {
         const failure = failureOfError(reason.error);
         if (!isContentScreeningFailure(failure)) {
           screeningRescue.delete(sessionId);
+          /* 0.13.0：普通失败（429/超时/账户额度…）——本回合插件已切过路由的话，
+           * 替用户代发「继续」把回合接上，而不是让用户手动重发。 */
+          scheduleFailureContinue(session, event.data?.turn ?? 0, failure, cfg);
           return;
         }
         if (cfg.contentRescue?.enabled === false) {

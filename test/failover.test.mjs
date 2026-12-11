@@ -1603,6 +1603,64 @@ test("applyConfigPatch：throttle 校验（非法 scope 整键拒绝、合法值
   assert.equal("throttle" in reset.overrides, false, "null = 删键回落默认（默认关）");
 });
 
+/* ---------------------------------------------------------------- 0.13.0：普通失败自动续跑 */
+
+function failureFixture() {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  /* 用 fakeCtx 自带的 sessionController（同时有 selectModel 和 prompt）——
+   * fakePromptController 只有 prompt，覆盖它会让切换通道消失（切换直接失败）。 */
+  const { ctx, hooks, controller } = fakeCtx({
+    services: { agents: { get: (id) => (id === "s1" ? agent : null) } },
+  });
+  ctx.llm.stream = behaviorStream({ nvidia6: "rate429", nvidia5: "ok" });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "nvidia5", model: "m" }],
+    contentFallback: null,
+    autoChain: false,
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  return { agent, controller, hooks };
+}
+
+test("普通失败自动续跑：429 切好路由后 turn/end 代发「继续」，不用手动重发", async () => {
+  const { agent, controller, hooks } = failureFixture();
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "nvidia6" });
+  assert.equal(agent.selects.length, 1, "request-error 已切到 nvidia5");
+  makeEmitter(hooks, agent)("turn/end", { turn: 1, reason: { kind: "error", error: { code: "RATE_LIMIT", status: 429, message: '429 {"title":"Too Many Requests"}' } } });
+  await flush();
+  assert.equal(controller.prompts.length, 1, "自动代发一条「继续」");
+  assert.equal(controller.prompts[0].content[0].text, "继续", "正文只有配置那句");
+});
+
+test("普通失败自动续跑：没切过路由（没有备选）时不代发", async () => {
+  const { agent, controller, hooks } = failureFixture();
+  makeEmitter(hooks, agent)("turn/end", { turn: 1, reason: { kind: "error", error: { code: "RATE_LIMIT", status: 429, message: "429" } } });
+  await flush();
+  assert.equal(controller.prompts.length, 0, "没有 override 就原地撞墙，不代发");
+});
+
+test("普通失败自动续跑：连续失败救援上限 3 次，之后停手", async () => {
+  const { agent, controller, hooks } = failureFixture();
+  for (let turn = 1; turn <= 4; turn += 1) {
+    await hooks.get("agent/request")[0]({ agent, turn, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+    await fireRequestError(hooks, { agent, turn, provider: "nvidia6" });
+    makeEmitter(hooks, agent)("turn/end", { turn, reason: { kind: "error", error: { code: "RATE_LIMIT", status: 429, message: "429" } } });
+    await flush();
+  }
+  assert.equal(controller.prompts.length, 3, "最多代发 3 次（防循环）");
+});
+
+test("普通失败自动续跑：子代理会话不代发（父代理已消费结果）", async () => {
+  const { controller, hooks } = failureFixture();
+  const sub = { id: "s1", header: { origin: "subagent" } };
+  makeEmitter(hooks, sub)("turn/end", { turn: 1, reason: { kind: "error", error: { code: "RATE_LIMIT", status: 429, message: "429" } } });
+  await flush();
+  assert.equal(controller.prompts.length, 0, "子代理不自救");
+});
+
 /* ---------------------------------------------------------------- 0.12.0：分类 / 组 / 状态机 / 被动统计 */
 
 test("classifyFailure：429 细分 rpm/tpm/并发，402 归 account，401 归 auth", () => {
@@ -1718,9 +1776,10 @@ test("阶梯熔断：同一端点连续 429 递增冷却（2min→10min→1h）�
 test("429 冷却中不代发「继续」：那一发就是给上游阶梯 +1", async () => {
   resetAgents();
   const agent = fakeAgent("s1");
-  const controller = fakePromptController();
-  const { ctx, hooks } = fakeCtx({
-    services: { agents: { get: (id) => (id === "s1" ? agent : null) }, sessionController: controller },
+  /* 用 fakeCtx 自带的 sessionController（同时有 selectModel 和 prompt）——
+   * fakePromptController 只有 prompt，覆盖它会让切换通道消失（切换直接失败）。 */
+  const { ctx, hooks, controller } = fakeCtx({
+    services: { agents: { get: (id) => (id === "s1" ? agent : null) } },
   });
   ctx.llm.stream = behaviorStream({ nvidia6: "ok", nvidia5: "ok" });
   apply(ctx, {
