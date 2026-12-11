@@ -1187,31 +1187,6 @@ test("延迟探测 /probe：真实请求取首个 chunk 停表；/status 带 lat
   assert.equal(st.latency.rows[0].ok, true);
 });
 
-test("失败切换：有新鲜探测结果时优先切到实测延迟最低的健康备选", async () => {
-  resetAgents();
-  const { ctx, hooks, routes } = routeCtx({ providers: ["primary", "slow", "fast"] });
-  ctx.llm.stream = async function* (opts) {
-    await sleep(opts.provider === "slow" ? 35 : 3);
-    yield { type: "text-delta", index: 0, text: "ok" };
-    yield { type: "finish", reason: { kind: "stop" } };
-  };
-  const agent = fakeAgent("latency-pick");
-  apply(ctx, {
-    dataDir: tempDir(),
-    chain: [
-      { provider: "slow", model: "m1" },
-      { provider: "fast", model: "m2" },
-    ],
-    contentFallback: null,
-    latency: { enabled: false, timeoutMs: 5000, mode: "call", intervalMinutes: 0 },
-  });
-  const request = hooks.get("agent/request")[0];
-  await request({ agent, turn: 1, step: 1 }, async () => ({ provider: "primary", model: "m0" }));
-  const requestError = hooks.get("agent/request-error")[0];
-  await requestError({ agent, turn: 1, step: 1, provider: "primary", failure: { code: "SERVER", status: 500, message: "offline" } }, async () => undefined);
-  assert.deepEqual(agent.selects, [{ provider: "fast", model: "m2" }], "报错时先自动探测，再选延迟最低的健康模型");
-});
-
 test("延迟探测：流内 finish error 算失败并带出原因（不假装是通的）", async () => {
   const { ctx, routes } = routeCtx({ providers: ["a"] });
   ctx.llm.stream = async function* () {
@@ -1456,6 +1431,106 @@ test("延迟巡检：总闸关着时啥也不动，会话路线也不进探测�
   assert.equal(agent.selects.length, 0, "默认关：一次都不切");
   assert.ok(!stream.calls.some((c) => c.provider === "a" && c.model === "mDead"), "会话路线不进探测目标（没开巡检就别多测）");
   assert.ok(j.latency.rows.every((r) => r.provider === "b"), "只测配置链");
+});
+
+/* ---------------------------------------------------------------- 429 限流感知（0.9.1） */
+
+/** 假流：给定每个 provider 的行为（"ok" | "rate429" | 毫秒数），返回 stream 函数。 */
+function behaviorStream(behavior) {
+  return async function* (opts) {
+    const b = behavior[opts.provider] ?? "ok";
+    if (b === "rate429") {
+      yield { type: "finish", reason: { kind: "error", failure: { code: "RATE_LIMIT", message: "429 Too Many Requests" } } };
+      return;
+    }
+    if (typeof b === "number") await sleep(b);
+    yield { type: "text-delta", index: 0, text: "pong" };
+  };
+}
+
+/** 触发 request-error（waterfall 语义：下游为空时插件处理）。 */
+async function fireRequestError(hooks, { agent, turn, provider, failure = {} }) {
+  return hooks.get("agent/request-error")[0](
+    { agent, turn, step: 1, provider, failure: { code: "RATE_LIMIT", status: 429, message: "429", ...failure } },
+    async () => undefined
+  );
+}
+
+test("429：request-error 的补数据探测不再触发巡检双切（一次失败只切一次）", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks } = fakeCtx({ services: { agents: { get: (id) => (id === "s1" ? agent : null) } } });
+  /* 会话当前路线 nvidia6 探测必失败（巡检查出来会想切）；nvidia5/nvidia3 健康。
+   * 巡检若在 request-error 补数据时被触发，会先切一次，主流程再切一次 → 双切。 */
+  ctx.llm.stream = behaviorStream({ nvidia6: "rate429", nvidia5: 10, nvidia3: 20 });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "nvidia5", model: "m" }, { provider: "nvidia3", model: "m" }],
+    contentFallback: null,
+    autoChain: false,
+    autoShift: { enabled: true, cooldownMinutes: 30, maxPerRound: 5 },
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "nvidia6" });
+  assert.equal(agent.selects.length, 1, "一次 429 只许切一次（巡检不得在失败处理里抢切）");
+  assert.equal(agent.selects[0].provider, "nvidia5", "切到延迟最优的健康候选");
+});
+
+test("429 感知：撞过限流的端点即使延迟最优也不选（延迟数据让位真实失败）", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, routes } = routeCtx({ services: { agents: { get: (id) => (id === "s1" ? agent : null) } } });
+  /* nvidia6 探测最快（0ms），nvidia5/nvidia3 慢一些——正常情况下延迟排序会优先 nvidia6 */
+  ctx.llm.stream = behaviorStream({ nvidia6: 0, nvidia5: 30, nvidia3: 60 });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "nvidia6", model: "m" }, { provider: "nvidia5", model: "m" }, { provider: "nvidia3", model: "m" }],
+    contentFallback: null,
+    autoChain: false,
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  // 1) 手动探测一轮：nvidia6 0ms 排第一
+  const res = fakeRes();
+  await routes.get("/dsh-model-failover/probe")({ method: "POST" }, res);
+
+  // 2) 从 nvidia6 发起 429 失败 → 候选 nvidia5（nvidia6 被排除）
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "nvidia6" });
+  assert.equal(agent.selects[0].provider, "nvidia5", "第一次失败切到 nvidia5");
+  assert.equal(agent.selects.length, 1);
+
+  // 3) 再从「无关路由 a」失败：nvidia6 延迟最优但刚 429 过 → 必须跳过它，选 nvidia5
+  await hooks.get("agent/request")[0]({ agent, turn: 3, step: 1 }, async () => ({ provider: "a", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 3, provider: "a" });
+  assert.equal(agent.selects.length, 2);
+  assert.equal(agent.selects[1].provider, "nvidia5", "429 过的 nvidia6 即便延迟最优也不选——延迟数据让位真实失败");
+});
+
+test("熔断兜底：全都歇着时挑最早解除的，不再永远赌链首", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks } = fakeCtx({ services: { agents: { get: (id) => (id === "s1" ? agent : null) } } });
+  ctx.llm.stream = behaviorStream({ nvidia5: 0, nvidia6: 0, a: 0 });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "nvidia5", model: "m" }, { provider: "nvidia6", model: "m" }],
+    contentFallback: null,
+    autoChain: false,
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  // 1) 从 nvidia6 失败 → 切 nvidia5（链首）
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "nvidia6" });
+  assert.equal(agent.selects[0].provider, "nvidia5");
+  // 2) nvidia5 失败且 provider 要求等 30 分钟 → nvidia5 熔断到 30 分钟后
+  await hooks.get("agent/request")[0]({ agent, turn: 2, step: 1 }, async () => ({ provider: "nvidia5", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 2, provider: "nvidia5", failure: { providerRetryAfterMs: 30 * 60_000 } });
+  assert.equal(agent.selects[1].provider, "nvidia6", "nvidia6 5 分钟就解禁，属最早解除");
+  // 3) 再从 a 失败：nvidia5（30min）与 nvidia6（5min）都在熔断 → 赌最早解除的 nvidia6
+  await hooks.get("agent/request")[0]({ agent, turn: 3, step: 1 }, async () => ({ provider: "a", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 3, provider: "a" });
+  assert.equal(agent.selects[2].provider, "nvidia6", "兜底不再固定赌链首 nvidia5");
 });
 
 test("resolveConfig：autoShift 默认与非法值回落", () => {

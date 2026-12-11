@@ -71,7 +71,7 @@ import {
 export const name = "dsh-model-failover";
 export const inject = ["llm", "webServer", "connection", "sessions", "sessionController", "agents"];
 
-const VERSION = "0.9.0"; /* 0.9.0：故障切换按近期实测延迟优先；探测超时定时器不再 unref，修复挂起 Promise 的测试/进程提前退出。0.8.0：延迟巡检自动切换（autoShift）——探测数据落地后评估：会话当前路线探测不通时自动切到实测最快且健康的备选；健康路线永不碰、同会话有冷却、agent 非空闲跳过、默认关闭。0.7.0：延迟探测（latency）——call 模式发 maxTokens=1 最小真实请求测首响应（默认），catalog 只测目录 RTT；设置页「测延迟」+ 自动轮测，/probe、/latency 接口。0.6.2（2026-12-09 全量审查）：atomicWriteJson 改 async 真睡眠；/status 会话表展示最近活跃 20 条；/config 空 POST {} 不空写覆盖层；client.js style 漏包修复 */
+const VERSION = "0.9.1"; /* 0.9.1：429 感知——真实请求撞过限流（RATE_LIMIT/QUOTA）的端点记 5 分钟限流窗口：延迟排序把它排到探测失败同级、候选选择跳过它；熔断兜底从「赌链首」改为「挑最早解除」；request-error 的补数据探测不再触发巡检自动切换（修一次失败双切）。0.9.0：故障切换按近期实测延迟优先；探测超时定时器不再 unref。0.8.0：延迟巡检自动切换（autoShift）。0.7.0：延迟探测（latency）。0.6.2：atomicWriteJson 改 async 真睡眠；/status 会话表展示最近活跃 20 条；/config 空 POST {} 不空写覆盖层 */
 
 /** 永不切换的失败码：这些失败换模型救不了，或者不该由我们替用户做主。 */
 const DEFAULT_IGNORE_CODES = Object.freeze([
@@ -781,6 +781,11 @@ export function apply(ctx, rawConfig = {}) {
   /** `${provider}\u0000${model}` -> { until, code, at } 跨回合熔断：歇着的候选不进轮 */
   const breakers = new Map();
   const pairKey = (provider, model) => `${provider}\u0000${model}`;
+  /** 最近真实请求撞过限流（429/RATE_LIMIT/QUOTA）的端点 -> until(ms)。与熔断分开记：
+   *  延迟探测是 1 token 的小请求，永远撞不到真实请求的配额墙——探测再绿的端点，
+   *  只要刚被 429 过就不该再被延迟排序推上来（0.9.1 实测教训：nvidia6 探测 409ms
+   *  健康、真实请求连续 429，插件按延迟优先把它切成了首选）。 */
+  const rateLimitedUntil = new Map();
 
   /** 记一笔熔断：歇 breakerMinutes 分钟；provider 带 retryAfter 就按它扩延（封顶半小时）。 */
   function recordBreaker(provider, model, code, failure, breakerMinutes) {
@@ -788,14 +793,24 @@ export function apply(ctx, rawConfig = {}) {
     const now = Date.now();
     const wait = Number(failure?.providerRetryAfterMs ?? 0);
     const extend = Number.isFinite(wait) && wait > 0 ? Math.min(wait, BREAKER_EXTEND_CAP_MS) : 0;
+    const until = Math.max(now + breakerMinutes * 60_000, now + extend);
     breakers.set(pairKey(provider, model), {
       at: new Date().toISOString(),
       code: String(code ?? ""),
-      until: Math.max(now + breakerMinutes * 60_000, now + extend)
+      until
     });
     if (breakers.size > 400) {
       const oldest = breakers.keys().next().value;
       if (oldest !== undefined) breakers.delete(oldest);
+    }
+    /* 限流单独记一笔（窗口至少 5 分钟）：熔断只管「别赌这个端点」，限流还要管
+     * 「延迟探测结果不可信」——两个语义不能混。 */
+    if (/RATE_LIMIT|QUOTA|TOO_MANY|429/i.test(String(code ?? ""))) {
+      rateLimitedUntil.set(pairKey(provider, model), Math.max(until, now + 5 * 60_000));
+      if (rateLimitedUntil.size > 400) {
+        const oldest = rateLimitedUntil.keys().next().value;
+        if (oldest !== undefined) rateLimitedUntil.delete(oldest);
+      }
     }
   }
 
@@ -896,14 +911,20 @@ export function apply(ctx, rawConfig = {}) {
   async function pickCandidate(st, from, cfg, opts = {}) {
     const sameModelOnly = opts.sameModelOnly === true; // 内容筛救援用：只挑「同一个模型换 provider」——换 key 后剥了图的请求有活路，换模型就不教而诛
     const now = Date.now();
-    let breakerFallback;
+    /** 熔断/限流中的候选：全都歇着时从这里挑「最早解除」的赌一把（0.9.1：原来只挑
+     *  第一个进熔断的 = 永远赌链首，链首在 429 风暴里是最先被烧穿的那个）。 */
+    const breakerFallbacks = [];
     const eligible = (cand, why) => {
       if (st.tried.has(routeKey(cand))) return false;
       if (cfg.excludeProviders.has(cand.provider)) return false;
       const bk = breakers.get(pairKey(cand.provider, cand.model));
       if (bk && now < bk.until) {
-        if (!breakerFallback)
-          breakerFallback = { ...cand, why, breakerUntil: bk.until, breakerCode: bk.code };
+        breakerFallbacks.push({ ...cand, why, breakerUntil: bk.until, breakerCode: bk.code });
+        return false;
+      }
+      const rl = rateLimitedUntil.get(pairKey(cand.provider, cand.model));
+      if (rl && now < rl) {
+        breakerFallbacks.push({ ...cand, why, breakerUntil: rl, breakerCode: "RATE_LIMIT" });
         return false;
       }
       return true;
@@ -913,6 +934,10 @@ export function apply(ctx, rawConfig = {}) {
      * 但不永久封杀（真实请求仍可验证恢复）。 */
     const freshnessMs = 30 * 60_000;
     const latencyRank = (cand) => {
+      /* 最近真实请求撞过 429 的端点：探测再绿也不可信——探测是 1 token 的小请求，
+       * 撞不到真实请求的配额墙。排到 rank 2，与探测失败同等对待。 */
+      const rl = rateLimitedUntil.get(`${cand.provider}\u0000${cand.model ?? ""}`);
+      if (rl && Date.now() < rl) return { rank: 2, ms: Number.MAX_SAFE_INTEGER };
       const row = latencyRows?.get(`${cand.provider}\u0000${cand.model ?? ""}`);
       if (!row || !row.at || Date.now() - Date.parse(row.at) > freshnessMs) return { rank: 1, ms: Number.MAX_SAFE_INTEGER };
       if (row.ok === true && Number.isFinite(row.ms)) return { rank: 0, ms: row.ms };
@@ -952,15 +977,18 @@ export function apply(ctx, rawConfig = {}) {
         return chosen;
       }
     }
-    if (breakerFallback) {
+    if (breakerFallbacks.length) {
       /* 内容筛救援不赌熔断中的源：连续 422 的回合再撞一个刚打过的端点只会体验更差，
        * 直接交给 contentFallback 终点兜底（普通失败仍赌——端点可能自己好了）。 */
       if (sameModelOnly) return undefined;
+      /* 全都歇着时挑「最早解除」的（0.9.1：原来挑第一个 = 永远赌链首）。429 风暴里
+       * 链首往往是最早被烧穿的那个，再赌它等于原地打转。 */
+      const pick = breakerFallbacks.sort((a, b) => a.breakerUntil - b.breakerUntil)[0];
       log(
-        `${routeLabel(breakerFallback)} 还在熔断里（${breakerFallback.breakerCode}，歇到 ` +
-          `${new Date(breakerFallback.breakerUntil).toLocaleTimeString()}），但没有活着的备选，赌一把照试`
+        `${routeLabel(pick)} 还在熔断/限流里（${pick.breakerCode}，歇到 ` +
+          `${new Date(pick.breakerUntil).toLocaleTimeString()}），但没有活着的备选，赌一把照试`
       );
-      return breakerFallback;
+      return pick;
     }
     return undefined;
   }
@@ -1066,7 +1094,9 @@ export function apply(ctx, rawConfig = {}) {
       });
       if (needsLatencyRefresh && !latencyRunning && configuredLatencyTargets.length) {
         try {
-          await runLatencyProbe("failover");
+          /* evaluateAutoShift:false —— 这里只补数据；巡检自动切换在失败处理中途
+           * 抢切会和下面的 pickCandidate 双切换（0.9.1 修）。 */
+          await runLatencyProbe("failover", { evaluateAutoShift: false });
         } catch (probeError) {
           warn(`故障切换前延迟探测失败，回退配置顺序：${probeError?.message ?? probeError}`);
         }
@@ -1938,7 +1968,7 @@ export function apply(ctx, rawConfig = {}) {
 
   /** 跑一轮：全部目标并发探测，结果写进 latencyRows（ok 的在前按 ms 排，见 latencyStatus）。
    *  返回是否真的跑了一轮（上一轮还在跑时返回 false，按钮上能看到提示）。 */
-  async function runLatencyProbe(trigger = "manual") {
+  async function runLatencyProbe(trigger = "manual", opts = {}) {
     if (latencyRunning) return false;
     const cfg = getCfg();
     const targets = latencyTargets(cfg);
@@ -1963,11 +1993,16 @@ export function apply(ctx, rawConfig = {}) {
       latencyRunning = false;
     }
     let rows = latencyStatus().rows;
-    /* 探测数据刚落地、最新鲜的时刻做一次巡检评估（autoShift 开着才真正动手） */
-    try {
-      await maybeAutoShift(rows);
-    } catch (err) {
-      warn(`延迟巡检自动切换失败：${err?.message ?? err}`);
+    /* 探测数据刚落地、最新鲜的时刻做一次巡检评估（autoShift 开着才真正动手）。
+     * `evaluateAutoShift:false` = 只刷新数据、不触发巡检——request-error 的补数据
+     * 必须用它：否则同一次失败会被巡检和主流程各切一次（0.9.0 实测同毫秒双切，
+     * 第二次覆盖第一次、switchesTotal +2）。 */
+    if (opts.evaluateAutoShift !== false) {
+      try {
+        await maybeAutoShift(rows);
+      } catch (err) {
+        warn(`延迟巡检自动切换失败：${err?.message ?? err}`);
+      }
     }
     rows = latencyStatus().rows;
     const fastest = rows.find((r) => r.ok);
