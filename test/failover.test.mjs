@@ -1533,6 +1533,76 @@ test("熔断兜底：全都歇着时挑最早解除的，不再永远赌链首",
   assert.equal(agent.selects[2].provider, "nvidia6", "兜底不再固定赌链首 nvidia5");
 });
 
+/* ---------------------------------------------------------------- 请求节流（0.10.0） */
+
+test("请求节流：窗口满时排队等滑出（第 rpm+1 个请求被延后，关掉则不排队）", async () => {
+  const runProbe = async (throttle) => {
+    const { ctx, hooks } = fakeCtx({});
+    apply(ctx, { dataDir: tempDir(), throttle });
+    const listener = hooks.get("llm/stream")[0];
+    assert.ok(listener, "llm/stream 监听挂上了");
+    const starts = [];
+    const fire = () => {
+      const stream = listener({ provider: "p", model: "m" }, async function* () {
+        starts.push(Date.now());
+        yield { type: "finish", reason: { kind: "stop" } };
+      });
+      return (async () => {
+        for await (const _ of stream) { /* consume */ }
+      })();
+    };
+    const t0 = Date.now();
+    await fire(); await fire(); await fire();
+    return { starts, elapsed: starts[2] - t0 };
+  };
+
+  const on = await runProbe({ enabled: true, scope: "provider", rpm: 2, windowMs: 200, maxWaitMs: 5000 });
+  assert.ok(on.elapsed >= 150, `第三个请求被节流排队（实际 ${on.elapsed}ms）`);
+
+  const off = await runProbe({ enabled: false });
+  assert.ok(off.elapsed < 100, "关着时不排队");
+});
+
+test("请求节流：global 口径让不同 provider 共享同一个窗口", async () => {
+  const { ctx, hooks } = fakeCtx({});
+  apply(ctx, { dataDir: tempDir(), throttle: { enabled: true, scope: "global", rpm: 2, windowMs: 200, maxWaitMs: 5000 } });
+  const listener = hooks.get("llm/stream")[0];
+  const starts = [];
+  const fire = (provider) => {
+    const stream = listener({ provider, model: "m" }, async function* () {
+      starts.push(Date.now());
+      yield { type: "finish", reason: { kind: "stop" } };
+    });
+    return (async () => { for await (const _ of stream) {} })();
+  };
+  const t0 = Date.now();
+  await fire("a"); await fire("b"); await fire("a"); // 第三个跨 provider 共享窗口 → 排队
+  assert.equal(starts.length, 3);
+  assert.ok(starts[2] - t0 >= 150, `共享窗口下跨 provider 也排队（实际 ${starts[2] - t0}ms）`);
+});
+
+test("resolveConfig：throttle 默认与非法值回落", () => {
+  assert.deepEqual(resolveConfig().throttle, { enabled: false, scope: "provider", rpm: 40, windowMs: 60000, maxWaitMs: 15000 }, "默认关、按 provider、40 次/分钟");
+  const cfg = resolveConfig({ throttle: { enabled: true, scope: "global", rpm: 0, windowMs: 500, maxWaitMs: 999999 } });
+  assert.equal(cfg.throttle.enabled, true);
+  assert.equal(cfg.throttle.scope, "global");
+  assert.equal(cfg.throttle.rpm, 40, "rpm 0 回默认");
+  assert.equal(cfg.throttle.windowMs, 500, "resolveConfig 对正数宽松（下界由 applyConfigPatch 把关）");
+  assert.equal(cfg.throttle.maxWaitMs, 999999, "同上：宽松层只拦负数，上界由设置页校验挡");
+});
+
+test("applyConfigPatch：throttle 校验（非法 scope 整键拒绝、合法值收下）", () => {
+  const ok = applyConfigPatch({}, { throttle: { enabled: true, scope: "global", rpm: 30, windowMs: 60000, maxWaitMs: 8000 } });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.overrides.throttle, { enabled: true, scope: "global", rpm: 30, windowMs: 60000, maxWaitMs: 8000 });
+  const bad = applyConfigPatch({}, { throttle: { enabled: true, scope: "nope", rpm: 30, windowMs: 60000, maxWaitMs: 8000 } });
+  assert.equal(bad.ok, false);
+  assert.deepEqual(bad.rejected, [{ key: "throttle", why: "throttle.scope 要 provider 或 global" }]);
+  const reset = applyConfigPatch({ throttle: { enabled: true, scope: "global", rpm: 30, windowMs: 60000, maxWaitMs: 8000 } }, { throttle: null });
+  assert.equal(reset.ok, true);
+  assert.equal("throttle" in reset.overrides, false, "null = 删键回落默认（默认关）");
+});
+
 test("resolveConfig：autoShift 默认与非法值回落", () => {
   assert.deepEqual(resolveConfig().autoShift, { enabled: false, cooldownMinutes: 30, maxPerRound: 3 }, "默认关");
   const cfg = resolveConfig({ autoShift: { enabled: true, cooldownMinutes: -5, maxPerRound: 999 } });

@@ -71,7 +71,7 @@ import {
 export const name = "dsh-model-failover";
 export const inject = ["llm", "webServer", "connection", "sessions", "sessionController", "agents"];
 
-const VERSION = "0.9.1"; /* 0.9.1：429 感知——真实请求撞过限流（RATE_LIMIT/QUOTA）的端点记 5 分钟限流窗口：延迟排序把它排到探测失败同级、候选选择跳过它；熔断兜底从「赌链首」改为「挑最早解除」；request-error 的补数据探测不再触发巡检自动切换（修一次失败双切）。0.9.0：故障切换按近期实测延迟优先；探测超时定时器不再 unref。0.8.0：延迟巡检自动切换（autoShift）。0.7.0：延迟探测（latency）。0.6.2：atomicWriteJson 改 async 真睡眠；/status 会话表展示最近活跃 20 条；/config 空 POST {} 不空写覆盖层 */
+const VERSION = "0.10.0"; /* 0.10.0：请求节流（throttle）——llm/stream 入口按 provider 做滑动窗口 RPM 限流（默认 40 次/60 秒），窗口满排队等滑出再发，从源头压掉免费层 429；0.9.1：429 限流感知 + 双切修复。0.9.0：延迟优先候选。0.8.0：延迟巡检自动切换。0.7.0：延迟探测。0.6.2：async 原子写 / 会话表 20 条 / 空 POST 不落盘 */
 
 /** 永不切换的失败码：这些失败换模型救不了，或者不该由我们替用户做主。 */
 const DEFAULT_IGNORE_CODES = Object.freeze([
@@ -318,6 +318,23 @@ export function resolveConfig(raw = {}) {
       cooldownMinutes: asCount(raw.autoShift?.cooldownMinutes, 30),
       maxPerRound: asCount(raw.autoShift?.maxPerRound, 3)
     },
+    /* 0.10.0：请求节流。按「每分钟调用次数」的免费层限流（如 NVIDIA 40 RPM），
+     * 在 llm/stream 入口做滑动窗口节流：每 provider 最近 windowMs 内调用数达到
+     * rpm 就排队等窗口滑出再发——探测永远测不出这个维度，只能从源头压住。 */
+    throttle: {
+      enabled: asBool(raw.throttle?.enabled, false),
+      /* NVIDIA 控制台明示「Your API Rate Limit: Up to 40 rpm」是**账户级**——
+       * 同一账户的多把 key 共享这个窗口。scope="global" 让所有 provider 共享
+       * 一个窗口（适合「多个 provider 其实是同一账户」）；scope="provider"
+       * （默认）各自 40（适合每个 provider 是独立账户）。 */
+      scope: raw.throttle?.scope === "global" ? "global" : "provider",
+      rpm: (() => {
+        const n = Number(raw.throttle?.rpm);
+        return Number.isFinite(n) && n >= 1 && n <= 1000 ? Math.floor(n) : 40;
+      })(),
+      windowMs: asCount(raw.throttle?.windowMs, 60_000),
+      maxWaitMs: asCount(raw.throttle?.maxWaitMs, 15_000)
+    },
     chain,
     excludeProviders: new Set(asArray(raw.excludeProviders).filter((p) => typeof p === "string" && p)),
     ignoreCodes: new Set(
@@ -343,6 +360,7 @@ export function configToJson(cfg) {
     autoContinue: { ...cfg.autoContinue },
     latency: { ...cfg.latency },
     autoShift: { ...cfg.autoShift },
+    throttle: { ...cfg.throttle },
     chain: cfg.chain.map((c) => ({ ...c })),
     excludeProviders: [...cfg.excludeProviders],
     ignoreCodes: [...cfg.ignoreCodes]
@@ -458,7 +476,7 @@ function resolveDshHome() {
 
 /** 覆盖层允许出现的键（dataDir 只能写在补丁/环境里，不许从设置页改）。 */
 const OVERRIDE_KEYS = new Set([
-  "enabled", "autoChain", "maxSwitches", "cooldownMinutes", "breakerMinutes", "contentFallback", "imageOffload", "contentRescue", "autoContinue", "latency", "autoShift", "chain", "excludeProviders", "ignoreCodes"
+  "enabled", "autoChain", "maxSwitches", "cooldownMinutes", "breakerMinutes", "contentFallback", "imageOffload", "contentRescue", "autoContinue", "latency", "autoShift", "throttle", "chain", "excludeProviders", "ignoreCodes"
 ]);
 
 function toStrList(v) {
@@ -645,6 +663,38 @@ export function applyConfigPatch(overrides, patch) {
         continue;
       }
       out[key] = { enabled, cooldownMinutes, maxPerRound };
+    } else if (key === "throttle") {
+      const v = value && typeof value === "object" && !Array.isArray(value) ? value : null;
+      if (!v) {
+        bump(key, "要 {enabled, rpm, windowMs, maxWaitMs}");
+        continue;
+      }
+      const enabled = v.enabled === void 0 ? false : v.enabled;
+      if (typeof enabled !== "boolean") {
+        bump(key, "throttle.enabled 要 true / false");
+        continue;
+      }
+      const scope = v.scope === void 0 ? "provider" : v.scope;
+      if (scope !== "provider" && scope !== "global") {
+        bump(key, "throttle.scope 要 provider 或 global");
+        continue;
+      }
+      const rpm = v.rpm === void 0 ? 40 : Number(v.rpm);
+      if (!Number.isFinite(rpm) || rpm < 1 || rpm > 1000 || Math.floor(rpm) !== rpm) {
+        bump(key, "throttle.rpm 要 1–1000 的整数");
+        continue;
+      }
+      const windowMs = v.windowMs === void 0 ? 60_000 : Number(v.windowMs);
+      if (!Number.isFinite(windowMs) || windowMs < 1000 || windowMs > 600_000 || Math.floor(windowMs) !== windowMs) {
+        bump(key, "throttle.windowMs 要 1000–600000 的整数（毫秒）");
+        continue;
+      }
+      const maxWaitMs = v.maxWaitMs === void 0 ? 15_000 : Number(v.maxWaitMs);
+      if (!Number.isFinite(maxWaitMs) || maxWaitMs < 0 || maxWaitMs > 120_000 || Math.floor(maxWaitMs) !== maxWaitMs) {
+        bump(key, "throttle.maxWaitMs 要 0–120000 的整数（毫秒）");
+        continue;
+      }
+      out[key] = { enabled, scope, rpm, windowMs, maxWaitMs };
     } else if (key === "chain") {
       if (!Array.isArray(value)) {
         bump(key, "要列表");
@@ -2045,6 +2095,79 @@ export function apply(ctx, rawConfig = {}) {
   if (typeof latencyHeartbeat?.unref === "function") latencyHeartbeat.unref();
   ctx.effect(() => () => clearInterval(latencyHeartbeat), "dsh-model-failover: latency heartbeat");
 
+  // ---------------------------------------------------------------- 请求节流（0.10.0）
+  /* 免费层按「每分钟调用次数」限流（NVIDIA 免费层 40 RPM 是典型值），探测是 20 tokens
+   * 的稀发小请求，永远撞不到这个墙——429 只会在真实使用叠起来时出现。这里挂在
+   * llm/stream 入口（每次模型调用的必经 waterfall）：按 provider 做滑动窗口计数，
+   * 窗口满就排队等最早的那次滑出窗口再发。从源头把「每分钟 40 次」压住，
+   * 429 就不再是配额战争的随机结果，而是排队换来的确定性等待。 */
+  const throttleWindows = new Map(); // provider -> 请求时间戳[]
+  const throttleWaiters = new Map(); // provider -> 排队中的请求数
+
+  const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  /** 申请一个发送许可：窗口内已有 rpm 次就等窗口滑出（最多 maxWaitMs，超时放行——
+   *  宁可让上游 429 再由失败转移接手，也不把请求无限挂起）。 */
+  async function acquireThrottleSlot(provider) {
+    const cfg = getCfg().throttle;
+    if (!cfg.enabled) return;
+    const { rpm, windowMs, maxWaitMs } = cfg;
+    const slotKey = cfg.scope === "global" ? "__all__" : provider;
+    for (;;) {
+      const now = Date.now();
+      const times = (throttleWindows.get(slotKey) ?? []).filter((t) => now - t < windowMs);
+      throttleWindows.set(slotKey, times);
+      if (times.length < rpm) {
+        times.push(now);
+        return;
+      }
+      const wait = Math.min(times[0] + windowMs - now + 50, maxWaitMs);
+      if (wait <= 0) {
+        /* 等满 maxWaitMs 还超限：放行（上游若 429，failure 记账与切换逻辑照常兜着） */
+        times.push(Date.now());
+        return;
+      }
+      throttleWaiters.set(slotKey, (throttleWaiters.get(slotKey) ?? 0) + 1);
+      try {
+        await sleepMs(wait);
+      } finally {
+        throttleWaiters.set(slotKey, Math.max(0, (throttleWaiters.get(slotKey) ?? 1) - 1));
+      }
+    }
+  }
+
+  ctx.on("llm/stream", (options, next) => {
+    const provider = String(options?.provider ?? "");
+    /* waterfall 标准形状：返回包装后的 AsyncIterable，等许可再进入下游流。
+     * llm-retry 在外层，它的每次重试都会再次进入这里——重试也计入窗口，正确。 */
+    return (async function* throttleStream() {
+      try {
+        await acquireThrottleSlot(provider);
+      } catch {
+        /* 节流自身出错绝不拦请求：放行，让失败逻辑照常处理 */
+      }
+      yield* next();
+    })();
+  });
+
+  function throttleStatus() {
+    const cfg = getCfg().throttle;
+    const now = Date.now();
+    const rows = [];
+    for (const [slotKey, times] of throttleWindows) {
+      const alive = times.filter((t) => now - t < cfg.windowMs);
+      const waiting = throttleWaiters.get(slotKey) ?? 0;
+      if (alive.length === 0 && waiting === 0) {
+        throttleWindows.delete(slotKey);
+        continue;
+      }
+      throttleWindows.set(slotKey, alive);
+      rows.push({ provider: slotKey, used: alive.length, limit: cfg.rpm, waiting });
+    }
+    rows.sort((a, b) => b.used - a.used);
+    return { enabled: cfg.enabled === true, scope: cfg.scope, rpm: cfg.rpm, windowMs: cfg.windowMs, rows };
+  }
+
   function buildStatus() {
     const cfg = getCfg(false); // 5 秒轮询的展示读：走 2 秒 TTL 缓存，别每拍读两次盘
     return {
@@ -2082,6 +2205,7 @@ export function apply(ctx, rawConfig = {}) {
         lastRun: lastAutoShiftAt,
         cooldowns: [...shiftCooldowns.entries()].map(([sessionId, rec]) => ({ sessionId, at: rec.at, to: rec.to }))
       },
+      throttle: throttleStatus(),
       paths: { dataDir, configFile },
       logs: logLines.slice(-12)
     };

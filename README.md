@@ -1,4 +1,4 @@
-﻿# dsh-model-failover
+# dsh-model-failover
 
 当前版本：**0.9.1**。
 
@@ -92,6 +92,16 @@ NVIDIA NIM 等上游的 content safety screening（`422: input rejected by conte
 - 与失败驱动的切换**分工**：失败驱动处理「请求撞上错误」，必要时先补测并优先选择实测延迟最低的健康备选；巡检处理「下一句话来之前路线已经死了」——省掉白烧一轮 llm-retry 退避的等待。两者共用 `selectRoute` 通道。
 - 每次巡检切换进「最近切换」（原因带 `LATENCY_PROBE`、目的地、实测毫秒数），状态卡显示冷却中的会话数与上次巡检时间。
 
+## 请求节流（0.10.0，throttle，默认关）
+
+免费层按「每分钟调用次数」限流（NVIDIA 控制台明示 **Up to 40 rpm，账户级**）。探测是 20 tokens 的稀发小请求，永远撞不到这个墙——429 只会在真实使用叠起来时出现。请求节流挂在 `llm/stream` 入口（每次模型调用的必经 waterfall）：按窗口做滑动计数，**达到上限就排队等最早那次滑出窗口再发**，从源头把「每分钟 40 次」压住。
+
+- **口径** `throttle.scope`：`provider`（默认，每个 provider 各自 40——适合「每个 key 独立账户」，多个会话共享同一 provider 的窗口）；`global`（所有 provider 共享 40——适合多把 key 其实是同一账户）。
+- **超频即排队**：`windowMs` 默认 60 秒，`maxWaitMs` 默认 15 秒——排队超时则放行，交给失败转移兜底（不把请求无限挂起）。要更稳可调大 `maxWaitMs`。
+- 排队是**确定性等待**，不是失败：429 从「随机失败 + 随机切换」变成「按窗口排队的延迟」。
+- 探测/自动续写/重试都走同一个入口，全都被计数——重试链不再是配额放大器。
+- 设置页：总开关 + 口径（provider/global）+ 每分钟上限 + 最大排队秒数；状态卡显示每个窗口的 `已用/上限（排队数）`。
+
 ## 候选怎么选
 
 1. `chain` 里显式配的 `[{provider, model}]`，按顺序，同一条不重复用；
@@ -111,6 +121,7 @@ NVIDIA NIM 等上游的 content safety screening（`422: input rejected by conte
 | `autoContinue` | `{enabled:true, maxContinues:3, promptText:"继续"}` | 输出截断自动续写（见上） |
 | `latency` | `{enabled:false, timeoutMs:8000, mode:"call", intervalMinutes:0}` | 延迟探测（0.7.0，见下）：`enabled` 只关自动轮测（手动按钮随时可用），`timeoutMs` 单条硬顶毫秒，`mode: call\|catalog`，`intervalMinutes` 轮测间隔分钟（0 = 只手动） |
 | `autoShift` | `{enabled:false, cooldownMinutes:30, maxPerRound:3}` | 延迟巡检自动切换（0.8.0，默认关，见下）：只在当前路线探测不通时，切到实测最快且健康的备选 |
+| `throttle` | `{enabled:false, scope:"provider", rpm:40, windowMs:60000, maxWaitMs:15000}` | 请求节流（0.10.0，默认关，见下）：按每分钟调用次数限流，超频排队等窗口滑出；scope=provider/global |
 | `contentFallback` | `{provider:"deepseek-account", model:"deepseek-flash"}` | 内容筛救援的终点兜底路由；显式 `null` = 关闭兜底 |
 | `excludeProviders` | `[]` | 不参与切换的 provider（比如不想动 deepseek-account） |
 | `ignoreCodes` | 见下 | 额外「永不切换」的失败码，**只增不减**：默认保护（ABORTED、CONTEXT_WINDOW_EXCEEDED、INVALID_REQUEST、IMAGE_OFFLOAD_REQUIRED）永远在，这里填的是追加项 |
@@ -146,7 +157,7 @@ NVIDIA NIM 等上游的 content safety screening（`422: input rejected by conte
 
 ## 验证
 
-- 单测：`node --test test/`（77 条，三个文件：`failover.test.mjs` 主流程（含延迟探测 call/catalog/超时/并发闸 + 巡检护栏：健康不动/只切实测最快/冷却/running 跳过/maxPerRound/excludeProviders/关闸不纳入）+ `gap.test.mjs` 真机形状与边界 + `client.test.mjs` 设置页真渲染/真 payload）。
+- 单测：`node --test test/`（83 条，三个文件：`failover.test.mjs` 主流程（含延迟探测 call/catalog/超时/并发闸、巡检护栏、429 限流感知、请求节流排队与 global 口径）+ `gap.test.mjs` 真机形状与边界 + `client.test.mjs` 设置页真渲染/真 payload）。
 - 真机：把某个会话的模型切到一个必失败的 provider/model，发一句话，看日志出现「切到 …」且回复正常；设置页改配置看状态卡变化。
 
 ## 卸载

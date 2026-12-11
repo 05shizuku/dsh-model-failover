@@ -306,6 +306,10 @@ window.__ModuleLoader__.load({
         autoShiftEnabled: cfg.autoShift?.enabled === true,
         autoShiftCooldownMin: cfg.autoShift?.cooldownMinutes ?? 30,
         autoShiftMaxPerRound: cfg.autoShift?.maxPerRound ?? 3,
+        throttleEnabled: cfg.throttle?.enabled === true,
+        throttleScope: cfg.throttle?.scope === 'global' ? 'global' : 'provider',
+        throttleRpm: cfg.throttle?.rpm ?? 40,
+        throttleMaxWaitSec: Math.round((cfg.throttle?.maxWaitMs ?? 15000) / 1000),
       }
       const setField = (key, value) => setForm({ ...cur, [key]: value })
       const recent = status.recent ?? []
@@ -345,6 +349,16 @@ window.__ModuleLoader__.load({
           : autoShift.lastRun
             ? `开着 · 上次巡检 ${fmtWhen(autoShift.lastRun)}（没有要切的会话）`
             : '开着，等第一轮探测'
+      const throttle = status.throttle ?? { enabled: false, rows: [] }
+      const throttleRows = throttle.rows ?? []
+      const throttleText = !throttle.enabled
+        ? '关着'
+        : throttleRows.length
+          ? throttleRows
+              .slice(0, 3)
+              .map((r) => `${r.provider} ${r.used}/${r.limit}${r.waiting ? `（${r.waiting} 排队）` : ''}`)
+              .join('、') + (throttleRows.length > 3 ? ' 等' : '')
+          : `开着（${throttle.rpm} 次/分钟），窗口空闲`
 
       const dirRows = dir.rows ?? []
       const dirKeys = new Set()
@@ -413,6 +427,7 @@ window.__ModuleLoader__.load({
               ['内容筛救援', rescueText],
               ['模型延迟', latencyText],
               ['延迟巡检', autoShiftText],
+              ['请求节流', throttleText],
               ['设置页覆盖', overrideKeys.length ? `${overrideKeys.length} 项（${overrideKeys.map((k) => (overrides[k] === null ? `${k}=关闭` : k)).join('、')}）` : '没有（全按默认）'],
               ['状态目录', status.paths?.dataDir ?? '—'],
             ],
@@ -606,6 +621,29 @@ window.__ModuleLoader__.load({
             h('input', { style: { ...C.input, minWidth: 56 }, type: 'number', min: 0, max: 50, value: cur.autoShiftMaxPerRound, onChange: (ev) => setField('autoShiftMaxPerRound', ev.target.value) }),
             h('span', { style: C.sub }, '个会话（上游大面积挂时不雪崩连切）'),
           ),
+          h('div', { style: { ...C.row, marginTop: 8 } },
+            h('label', null, h('input', { type: 'checkbox', checked: Boolean(cur.throttleEnabled), onChange: (ev) => setField('throttleEnabled', ev.target.checked) }), ' 请求节流：按「每分钟调用次数」限制——免费层 429 的根治（超频排队等窗口滑出，不再撞墙）'),
+          ),
+          h(
+            'div',
+            { style: C.row },
+            h('span', { style: C.sub }, '计数口径'),
+            h(
+              'select',
+              { style: { ...C.input, minWidth: 300 }, value: cur.throttleScope, onChange: (ev) => setField('throttleScope', ev.target.value) },
+              h('option', { value: 'provider' }, '每个 provider 各自独立 40 次（key 分属不同账户）'),
+              h('option', { value: 'global' }, '所有 provider 共享 40 次（多把 key 其实是同一账户，NVIDIA 配额按账户算）'),
+            ),
+          ),
+          h(
+            'div',
+            { style: C.row },
+            h('span', { style: C.sub }, '每分钟最多'),
+            h('input', { style: { ...C.input, minWidth: 56 }, type: 'number', min: 1, max: 1000, value: cur.throttleRpm, onChange: (ev) => setField('throttleRpm', ev.target.value) }),
+            h('span', { style: C.sub }, '次调用；最多排队等'),
+            h('input', { style: { ...C.input, minWidth: 56 }, type: 'number', min: 0, max: 120, value: cur.throttleMaxWaitSec, onChange: (ev) => setField('throttleMaxWaitSec', ev.target.value) }),
+            h('span', { style: C.sub }, '秒（超时放行，交给失败转移兜底）'),
+          ),
           h(
             'div',
             { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
@@ -751,6 +789,10 @@ window.__ModuleLoader__.load({
                   if (autoShiftCooldownMin === null) return
                   const autoShiftMaxPerRound = intField('一轮巡检最多切（个会话）', cur.autoShiftMaxPerRound, 0, 50)
                   if (autoShiftMaxPerRound === null) return
+                  const throttleRpm = intField('每分钟调用上限', cur.throttleRpm, 1, 1000)
+                  if (throttleRpm === null) return
+                  const throttleMaxWaitSec = intField('节流最大排队（秒）', cur.throttleMaxWaitSec, 0, 120)
+                  if (throttleMaxWaitSec === null) return
                   const promptText = String(cur.autoContinueText ?? '').trim()
                   if (promptText === '') {
                     setNotice('')
@@ -787,6 +829,13 @@ window.__ModuleLoader__.load({
                       enabled: Boolean(cur.autoShiftEnabled),
                       cooldownMinutes: autoShiftCooldownMin,
                       maxPerRound: autoShiftMaxPerRound,
+                    },
+                    throttle: {
+                      enabled: Boolean(cur.throttleEnabled),
+                      scope: cur.throttleScope === 'global' ? 'global' : 'provider',
+                      rpm: throttleRpm,
+                      windowMs: 60000,
+                      maxWaitMs: throttleMaxWaitSec * 1000,
                     },
                     chain: chainPayload,
                   })
