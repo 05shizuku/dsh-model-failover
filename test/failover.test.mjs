@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { apply, applyConfigPatch, configToJson, resolveConfig } from "../index.js";
+import { apply, applyConfigPatch, classifyFailure, configToJson, resolveConfig } from "../index.js";
 
 /** 临时数据目录：让 apply 别读真机 ~/.dsh/.dsh-model-failover/config.json 的覆盖层。 */
 const tempDirs = []
@@ -1601,6 +1601,79 @@ test("applyConfigPatch：throttle 校验（非法 scope 整键拒绝、合法值
   const reset = applyConfigPatch({ throttle: { enabled: true, scope: "global", rpm: 30, windowMs: 60000, maxWaitMs: 8000 } }, { throttle: null });
   assert.equal(reset.ok, true);
   assert.equal("throttle" in reset.overrides, false, "null = 删键回落默认（默认关）");
+});
+
+/* ---------------------------------------------------------------- 0.12.0：分类 / 组 / 状态机 / 被动统计 */
+
+test("classifyFailure：429 细分 rpm/tpm/并发，402 归 account，401 归 auth", () => {
+  assert.equal(classifyFailure({ code: "RATE_LIMIT", status: 429, message: '429 {"title":"Too Many Requests"}' }).kind, "rpm");
+  assert.equal(classifyFailure({ code: "RATE_LIMIT", status: 429, message: "tokens per minute exceeded (TPM)" }).kind, "tpm");
+  assert.equal(classifyFailure({ code: "RATE_LIMIT", status: 429, message: "too many concurrent requests" }).kind, "concurrency");
+  assert.equal(classifyFailure({ code: "ACCOUNT_QUOTA", status: 402, message: "Insufficient Balance" }).kind, "account");
+  assert.equal(classifyFailure({ code: "AUTH", status: 401, message: "invalid api key" }).kind, "auth");
+  assert.equal(classifyFailure({ code: "SERVER", status: 500, message: "500" }).kind, "server");
+  assert.equal(classifyFailure({ code: "TIMEOUT", message: "ETIMEDOUT" }).kind, "timeout");
+});
+
+test("providerGroups：account 级失败整组冷却（同账户多 key 不再轮流撞墙）", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, routes } = routeCtx({ services: { agents: { get: (id) => (id === "s1" ? agent : null) } } });
+  ctx.llm.stream = behaviorStream({ nvidia5: "ok", nvidia6: "ok", a: "ok" });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "nvidia5", model: "m" }],
+    contentFallback: null,
+    autoChain: false,
+    providerGroups: [["nvidia5", "nvidia6"]],
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "nvidia5", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "nvidia5", failure: { code: "ACCOUNT_QUOTA", status: 402, message: "Insufficient Balance" } });
+  const res = fakeRes();
+  await routes.get("/dsh-model-failover/status")({ method: "GET" }, res);
+  const st = JSON.parse(res.body);
+  const p5 = st.breakers.find((b) => b.provider === "nvidia5");
+  const p6 = st.breakers.find((b) => b.provider === "nvidia6");
+  assert.ok(p5 && p6, "组内兄弟 provider 一起进冷却");
+  assert.ok(p5.restMs > 29 * 60_000, "account 级冷却至少 30 分钟");
+});
+
+test("被动统计：真实请求的 TTFT/成败进样本，状态机据此判 healthy/rate_limited", async () => {
+  const { ctx, hooks, routes } = routeCtx({});
+  apply(ctx, { dataDir: tempDir(), chain: [], contentFallback: null, autoChain: false });
+  const listener = hooks.get("llm/stream")[0];
+  assert.ok(listener, "llm/stream 监听挂上了");
+  const consume = (provider, model, gen) => (async () => {
+    const stream = listener({ provider, model }, gen);
+    for await (const _ of stream) { /* consume */ }
+  })();
+  await consume("nvidia6", "m", async function* () {
+    yield { type: "text-delta", index: 0, text: "p" };
+    yield { type: "finish", reason: { kind: "stop" } };
+  });
+  const res1 = fakeRes();
+  await routes.get("/dsh-model-failover/status")({ method: "GET" }, res1);
+  const st1 = JSON.parse(res1.body);
+  const sample = st1.samples.find((s) => s.provider === "nvidia6");
+  assert.ok(sample, "样本进账");
+  assert.equal(sample.ok, 1);
+  assert.ok(Number.isFinite(sample.medianTtftMs), "TTFT 中位数有值");
+  const state1 = st1.states.find((s) => s.provider === "nvidia6");
+  assert.equal(state1.state, "healthy", "有成功样本 = healthy");
+
+  // 429 后：rate_limited
+  const { ctx: c2, hooks: h2, routes: r2 } = routeCtx({});
+  const agent = fakeAgent("s1");
+  c2.llm.stream = behaviorStream({ nvidia6: "ok", nvidia5: "ok" });
+  apply(c2, { dataDir: tempDir(), chain: [{ provider: "nvidia5", model: "m" }], contentFallback: null, autoChain: false, latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 } });
+  await h2.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(h2, { agent, turn: 1, provider: "nvidia6" });
+  const res2 = fakeRes();
+  await r2.get("/dsh-model-failover/status")({ method: "GET" }, res2);
+  const st2 = JSON.parse(res2.body);
+  const state2 = st2.states.find((s) => s.provider === "nvidia6");
+  assert.equal(state2.state, "rate_limited", "429 冷却中 = rate_limited");
 });
 
 test("阶梯熔断：同一端点连续 429 递增冷却（2min→10min→1h），成功一次清零", async () => {

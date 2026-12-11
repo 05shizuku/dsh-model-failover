@@ -103,6 +103,16 @@ NVIDIA NIM 等上游的 content safety screening（`422: input rejected by conte
 - 探测/自动续写/重试都走同一个入口，全都被计数——重试链不再是配额放大器。
 - 设置页：总开关 + 口径（provider/global）+ 每分钟上限 + 最大排队秒数；状态卡显示每个窗口的 `已用/上限（排队数）`。
 
+## 0.12.0：失败分类 / 额度组 / 状态机 / 被动统计 / 决策解释
+
+- **429 分类**（`classifyFailure`）：rpm（分钟调用数）/ tpm（token 预算）/ concurrency / account（402、余额、quota）/ server / timeout / auth，各有冷却基线（rpm 2min、tpm 10min、account 30min、auth 60min），再叠加阶梯（2min→10min→1h→1天）。
+- **额度组**（`providerGroups`）：组内 provider 共享限流窗口与冷却——同账户多 key 不再被当成多份额度；默认每个 provider 独立（对应「每 key 独立账户」）。account 级失败**整组冷却**。
+- **状态机**（`/status.states`）：open / rate_limited / half_open / degraded / healthy / unknown 统一视图；熔断过期后保留 hits 供 half_open 判定与阶梯递增（不再过期即删、重置阶梯）。
+- **被动统计**（`/status.samples`）：真实请求的 TTFT（首 chunk）与成败进样本（每端点最近 20 次），调度排序优先用真实 TTFT 中位数（样本 ≥3），探测数据兜底；设置页显示「实测 TTFT 中位 + 成功率」。
+- **决策解释**：每条切换记录带 `explain`（失败分类 → 排除原因 → 选中理由），设置页折叠展示。
+- 单测 88 条全绿（新增 classifyFailure 分类、组级冷却、被动样本与状态机）。
+
+> 驻留时间/切换优势阈值：失败驱动切换必须立即生效（驻留会伤救火），性能型切换由 `autoShift.cooldownMinutes`（默认 30 分钟）兜底——重写驻留机制在当前调度结构里没有额外收益，故未引入。
 ## 候选怎么选
 
 1. `chain` 里显式配的 `[{provider, model}]`，按顺序，同一条不重复用；

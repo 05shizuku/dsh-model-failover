@@ -71,7 +71,50 @@ import {
 export const name = "dsh-model-failover";
 export const inject = ["llm", "webServer", "connection", "sessions", "sessionController", "agents"];
 
-const VERSION = "0.11.0"; /* 0.11.0：阶梯熔断（2min→10min→1h→1天，成功一次清零）+ 429 冷却中不代发「继续」+ 巡检把限流中的路由也当坏路线。0.10.0：请求节流——llm/stream 入口滑动窗口 RPM 限流（默认 40 次/60 秒），窗口满排队等滑出再发；0.9.1：429 限流感知 + 双切修复。0.9.0：延迟优先候选。0.8.0：延迟巡检自动切换。0.7.0：延迟探测。0.6.2：async 原子写 / 会话表 20 条 / 空 POST 不落盘 */
+const VERSION = "0.12.0"; /* 0.11.0：阶梯熔断（2min→10min→1h→1天，成功一次清零）+ 429 冷却中不代发「继续」+ 巡检把限流中的路由也当坏路线。0.10.0：请求节流——llm/stream 入口滑动窗口 RPM 限流（默认 40 次/60 秒），窗口满排队等滑出再发；0.9.1：429 限流感知 + 双切修复。0.9.0：延迟优先候选。0.8.0：延迟巡检自动切换。0.7.0：延迟探测。0.6.2：async 原子写 / 会话表 20 条 / 空 POST 不落盘 */
+
+/** 失败分类 → 冷却矩阵（0.12.0）。不同 kind 的可操作语义完全不同：
+ *  - rpm：分钟窗口调用数超限，短冷却，切到别的 key 有活路；
+ *  - tpm：token 预算超限，中冷却（大上下文会话常见）；
+ *  - account：402/余额/quota 类账户级问题，长冷却，**整组 provider 一起标**；
+ *  - concurrency：并发超限，中冷却；
+ *  - server/timeout：端点不稳，短冷却；
+ *  - auth：key 失效，长冷却并提示人工处理。 */
+const FAILURE_COOLDOWN_MINUTES = Object.freeze({
+  rpm: 2,
+  tpm: 10,
+  account: 30,
+  concurrency: 10,
+  server: 2,
+  timeout: 2,
+  auth: 60,
+  other: 2
+});
+
+/**
+ * 把一次失败拆成可操作的 kind（不只看 429 字面量）。
+ * @param {Record<string, unknown>} failure
+ * @returns {{ kind: string, retryAfterMs: number }}
+ */
+export function classifyFailure(failure) {
+  const status = Number(failure?.status);
+  const code = String(failure?.code ?? "").toUpperCase();
+  const msg = String(failure?.message ?? "");
+  const retryAfterMs = Number(failure?.providerRetryAfterMs) > 0 ? Number(failure.providerRetryAfterMs) : 0;
+  if (status === 402 || /ACCOUNT_QUOTA|INSUFFICIENT_BALANCE|BALANCE|余额/i.test(`${code} ${msg}`)) {
+    return { kind: "account", retryAfterMs };
+  }
+  const isRate = status === 429 || /RATE_LIMIT|TOO_MANY/i.test(code) || /too many requests|rate.?limit|429/i.test(msg);
+  if (isRate) {
+    if (/tpm|token/i.test(`${code} ${msg}`) && /per.?minute|tokens per|TPM/i.test(msg)) return { kind: "tpm", retryAfterMs };
+    if (/concurren|parallel|simultaneous/i.test(msg)) return { kind: "concurrency", retryAfterMs };
+    return { kind: "rpm", retryAfterMs };
+  }
+  if (status === 401 || status === 403 || /AUTH|CREDENTIAL|PERMISSION|FORBIDDEN/i.test(code)) return { kind: "auth", retryAfterMs };
+  if (status >= 500 || /SERVER|INTERNAL|BAD_GATEWAY|UNAVAILABLE/i.test(code)) return { kind: "server", retryAfterMs };
+  if (status === 408 || /TIMEOUT|ETIMEDOUT|ECONNRESET/i.test(`${code} ${msg}`)) return { kind: "timeout", retryAfterMs };
+  return { kind: "other", retryAfterMs };
+}
 
 /** 永不切换的失败码：这些失败换模型救不了，或者不该由我们替用户做主。 */
 const DEFAULT_IGNORE_CODES = Object.freeze([
@@ -336,6 +379,16 @@ export function resolveConfig(raw = {}) {
       maxWaitMs: asCount(raw.throttle?.maxWaitMs, 15_000)
     },
     chain,
+    /* 0.12.0：额度作用域分组——组内 provider 共享限流窗口/冷却/阶梯（同账户多 key
+     * 或同一网关的多个路由）。默认空 = 每个 provider 自己是独立组（对应「每 key
+     * 独立账户」）。写法：providerGroups: [["nvidia","nvida"],["nvidia3"]] */
+    providerGroups: (() => {
+      const groupOf = new Map();
+      asArray(raw.providerGroups).filter(Array.isArray).forEach((arr, i) => {
+        for (const p of arr) if (typeof p === "string" && p) groupOf.set(p, `g${i}`);
+      });
+      return groupOf;
+    })(),
     excludeProviders: new Set(asArray(raw.excludeProviders).filter((p) => typeof p === "string" && p)),
     ignoreCodes: new Set(
       /* 默认保护（主动中止/上下文超限/请求本身坏）**永远在**：以前这里是「全量替换」，
@@ -361,6 +414,7 @@ export function configToJson(cfg) {
     latency: { ...cfg.latency },
     autoShift: { ...cfg.autoShift },
     throttle: { ...cfg.throttle },
+    providerGroups: [...cfg.providerGroups].map(([provider, group]) => ({ provider, group })),
     chain: cfg.chain.map((c) => ({ ...c })),
     excludeProviders: [...cfg.excludeProviders],
     ignoreCodes: [...cfg.ignoreCodes]
@@ -476,7 +530,7 @@ function resolveDshHome() {
 
 /** 覆盖层允许出现的键（dataDir 只能写在补丁/环境里，不许从设置页改）。 */
 const OVERRIDE_KEYS = new Set([
-  "enabled", "autoChain", "maxSwitches", "cooldownMinutes", "breakerMinutes", "contentFallback", "imageOffload", "contentRescue", "autoContinue", "latency", "autoShift", "throttle", "chain", "excludeProviders", "ignoreCodes"
+  "enabled", "autoChain", "maxSwitches", "cooldownMinutes", "breakerMinutes", "contentFallback", "imageOffload", "contentRescue", "autoContinue", "latency", "autoShift", "throttle", "providerGroups", "chain", "excludeProviders", "ignoreCodes"
 ]);
 
 function toStrList(v) {
@@ -695,6 +749,17 @@ export function applyConfigPatch(overrides, patch) {
         continue;
       }
       out[key] = { enabled, scope, rpm, windowMs, maxWaitMs };
+    } else if (key === "providerGroups") {
+      if (!Array.isArray(value)) {
+        bump(key, "要 [ [\"a\",\"b\"], [\"c\"] ] 这种分组列表");
+        continue;
+      }
+      const groups = value.filter(Array.isArray).map((arr) => arr.filter((p) => typeof p === "string" && p));
+      if (value.filter(Array.isArray).length !== value.length) {
+        bump(key, "每一项都必须是 provider 名数组");
+        continue;
+      }
+      out[key] = groups.filter((arr) => arr.length > 0);
     } else if (key === "chain") {
       if (!Array.isArray(value)) {
         bump(key, "要列表");
@@ -836,6 +901,67 @@ export function apply(ctx, rawConfig = {}) {
    *  只要刚被 429 过就不该再被延迟排序推上来（0.9.1 实测教训：nvidia6 探测 409ms
    *  健康、真实请求连续 429，插件按延迟优先把它切成了首选）。 */
   const rateLimitedUntil = new Map();
+  /** 0.12.0 被动样本：每个端点最近 20 次真实请求的 TTFT（毫秒）。探测是 20 tokens 的
+   *  小请求，真实 TTFT 才是用户体感的延迟——调度排序优先用它，探测数据兜底。 */
+  const routeSamples = new Map(); // key -> { ttft: number[], ok, fail, fails, lastAt }
+  const SAMPLE_WINDOW = 20;
+
+  function sampleOf(provider, model) {
+    const key = pairKey(provider, model);
+    let s = routeSamples.get(key);
+    if (!s) {
+      s = { ttft: [], ok: 0, fail: 0, fails: 0, lastAt: 0 };
+      routeSamples.set(key, s);
+      if (routeSamples.size > 400) {
+        const oldest = routeSamples.keys().next().value;
+        if (oldest !== undefined) routeSamples.delete(oldest);
+      }
+    }
+    return s;
+  }
+
+  function recordSample(provider, model, { ok, ttftMs }) {
+    if (!provider || !model) return;
+    const s = sampleOf(provider, model);
+    if (ok) {
+      s.ok += 1;
+      s.fails = 0;
+      if (Number.isFinite(ttftMs) && ttftMs >= 0) {
+        s.ttft.push(ttftMs);
+        if (s.ttft.length > SAMPLE_WINDOW) s.ttft.shift();
+      }
+    } else {
+      s.fail += 1;
+      s.fails += 1;
+    }
+    s.lastAt = Date.now();
+  }
+
+  function medianOf(arr) {
+    if (!arr.length) return null;
+    const x = [...arr].sort((a, b) => a - b);
+    const m = Math.floor(x.length / 2);
+    return x.length % 2 ? x[m] : Math.round((x[m - 1] + x[m]) / 2);
+  }
+
+  /** 0.12.0 统一状态视图（实时计算，不改存储）：调度与设置页共用一套状态词。
+   *  open：熔断未到期；rate_limited：429 窗口内；half_open：熔断过期、等一次成功确认；
+   *  degraded：连续失败 ≥2 但还有成功样本；healthy：有样本且未见异常；unknown：零样本。 */
+  function stateOf(provider, model) {
+    const key = pairKey(provider, model);
+    const now = Date.now();
+    const bk = breakers.get(key);
+    const rl = rateLimitedUntil.get(key);
+    if (bk && now < bk.until) {
+      return { state: rl && now < rl ? "rate_limited" : "open", until: bk.until, hits: bk.hits ?? 0, kind: bk.kind ?? null };
+    }
+    if (rl && now < rl) return { state: "rate_limited", until: rl, hits: bk?.hits ?? 0, kind: bk?.kind ?? "rpm" };
+    if (bk && (bk.hits ?? 0) > 0) return { state: "half_open", until: 0, hits: bk.hits, kind: bk.kind ?? null };
+    const s = routeSamples.get(key);
+    if (s && s.fails >= 2) return { state: "degraded", until: 0, hits: 0, kind: null };
+    if (s && (s.ok > 0 || s.fail > 0)) return { state: "healthy", until: 0, hits: 0, kind: null };
+    return { state: "unknown", until: 0, hits: 0, kind: null };
+  }
 
   /* NVIDIA 免费层的惩罚是阶梯式的：分钟窗口内的 429 约 90s 恢复，但连续命中会在
    * 滚动 24 小时窗口上累计升级（2min → 10min → 1h → 1 天），一次成功请求才清零。
@@ -843,36 +969,56 @@ export function apply(ctx, rawConfig = {}) {
    * 同一端点连续失败递增冷却（以 breakerMinutes 为下限），成功一次清零。 */
   const BREAKER_LADDER_MINUTES = Object.freeze([2, 10, 60, 1440]);
 
-  /** 记一笔熔断：连续失败按阶梯递增；provider 带 retryAfter 就按它扩延（封顶半小时）。 */
-  function recordBreaker(provider, model, code, failure, breakerMinutes) {
+  /** provider → 额度组键：配了 providerGroups 用组名，否则每个 provider 自成一組。 */
+  function groupKeyOf(provider, cfg) {
+    if (!cfg?.providerGroups || cfg.providerGroups.size === 0) return `p:${provider}`;
+    return cfg.providerGroups.get(provider) ?? `p:${provider}`;
+  }
+  /** 组内全部 provider（account 级失败要整组标记）。 */
+  function groupMembersOf(provider, cfg) {
+    if (!cfg?.providerGroups || cfg.providerGroups.size === 0) return [provider];
+    const g = cfg.providerGroups.get(provider);
+    if (!g) return [provider];
+    return [...cfg.providerGroups].filter(([, gg]) => gg === g).map(([p]) => p);
+  }
+
+  /** 记一笔熔断：失败先分类（0.12.0），冷却 = max(breakerMinutes, kind 基线, 阶梯)；
+   *  account 级失败整组标记（同账户的兄弟 provider 一起歇）；provider 带 retryAfter 就按它扩延。 */
+  function recordBreaker(provider, model, code, failure, breakerMinutes, cfg) {
     if (!provider || !model) return;
     const now = Date.now();
     const wait = Number(failure?.providerRetryAfterMs ?? 0);
     const extend = Number.isFinite(wait) && wait > 0 ? Math.min(wait, BREAKER_EXTEND_CAP_MS) : 0;
-    const key = pairKey(provider, model);
-    const prev = breakers.get(key);
-    const hits = (prev?.hits ?? 0) + 1;
-    const ladder = BREAKER_LADDER_MINUTES[Math.min(hits - 1, BREAKER_LADDER_MINUTES.length - 1)];
-    /* 下限取用户配置的 breakerMinutes（0 = 不歇 → 用阶梯本身），不越过用户意图 */
-    const baseMs = breakerMinutes > 0 ? Math.max(breakerMinutes * 60_000, ladder * 60_000) : ladder * 60_000;
-    const until = Math.max(now + baseMs, now + extend);
-    breakers.set(key, {
-      at: new Date().toISOString(),
-      code: String(code ?? ""),
-      until,
-      hits
-    });
-    if (breakers.size > 400) {
-      const oldest = breakers.keys().next().value;
-      if (oldest !== undefined) breakers.delete(oldest);
-    }
-    /* 限流单独记一笔（窗口至少 5 分钟）：熔断只管「别赌这个端点」，限流还要管
-     * 「延迟探测结果不可信」——两个语义不能混。 */
-    if (/RATE_LIMIT|QUOTA|TOO_MANY|429/i.test(String(code ?? ""))) {
-      rateLimitedUntil.set(pairKey(provider, model), Math.max(until, now + 5 * 60_000));
-      if (rateLimitedUntil.size > 400) {
-        const oldest = rateLimitedUntil.keys().next().value;
-        if (oldest !== undefined) rateLimitedUntil.delete(oldest);
+    const { kind } = classifyFailure({ code, status: failure?.status, message: failure?.message });
+    const kindBaseMs = (FAILURE_COOLDOWN_MINUTES[kind] ?? 2) * 60_000;
+    const targets = kind === "account" ? groupMembersOf(provider, cfg) : [provider];
+    for (const p of targets) {
+      const key = pairKey(p, model);
+      const prev = breakers.get(key);
+      const hits = (prev?.hits ?? 0) + 1;
+      const ladder = BREAKER_LADDER_MINUTES[Math.min(hits - 1, BREAKER_LADDER_MINUTES.length - 1)];
+      const floorMs = breakerMinutes > 0 ? breakerMinutes * 60_000 : 0;
+      const until = Math.max(now + floorMs, now + kindBaseMs, now + ladder * 60_000, now + extend);
+      breakers.set(key, {
+        at: new Date().toISOString(),
+        code: String(code ?? ""),
+        kind,
+        until,
+        hits
+      });
+      if (breakers.size > 400) {
+        const oldest = breakers.keys().next().value;
+        if (oldest !== undefined) breakers.delete(oldest);
+      }
+      /* 限流单独记一笔（窗口至少 5 分钟）：熔断只管「别赌这个端点」，限流还要管
+       * 「延迟探测结果不可信」——两个语义不能混。分类后限流类一并覆盖。 */
+      if (kind === "rpm" || kind === "tpm" || kind === "account" || kind === "concurrency" ||
+          /RATE_LIMIT|QUOTA|TOO_MANY|429/i.test(String(code ?? ""))) {
+        rateLimitedUntil.set(key, Math.max(until, now + 5 * 60_000));
+        if (rateLimitedUntil.size > 400) {
+          const oldest = rateLimitedUntil.keys().next().value;
+          if (oldest !== undefined) rateLimitedUntil.delete(oldest);
+        }
       }
     }
   }
@@ -997,11 +1143,17 @@ export function apply(ctx, rawConfig = {}) {
      * 但不永久封杀（真实请求仍可验证恢复）。 */
     const freshnessMs = 30 * 60_000;
     const latencyRank = (cand) => {
+      const cellKey = `${cand.provider}\u0000${cand.model ?? ""}`;
       /* 最近真实请求撞过 429 的端点：探测再绿也不可信——探测是 1 token 的小请求，
        * 撞不到真实请求的配额墙。排到 rank 2，与探测失败同等对待。 */
-      const rl = rateLimitedUntil.get(`${cand.provider}\u0000${cand.model ?? ""}`);
+      const rl = rateLimitedUntil.get(cellKey);
       if (rl && Date.now() < rl) return { rank: 2, ms: Number.MAX_SAFE_INTEGER };
-      const row = latencyRows?.get(`${cand.provider}\u0000${cand.model ?? ""}`);
+      /* 0.12.0：真实请求的 TTFT 中位数优先（样本 ≥3），探测数据兜底——体感延迟
+       * 以真实调用为准，探测只补「没跑过的新端点」。 */
+      const sample = routeSamples.get(cellKey);
+      const passive = sample && sample.ttft.length >= 3 ? medianOf(sample.ttft) : null;
+      if (passive !== null) return { rank: 0, ms: passive };
+      const row = latencyRows?.get(cellKey);
       if (!row || !row.at || Date.now() - Date.parse(row.at) > freshnessMs) return { rank: 1, ms: Number.MAX_SAFE_INTEGER };
       if (row.ok === true && Number.isFinite(row.ms)) return { rank: 0, ms: row.ms };
       return { rank: 2, ms: Number.MAX_SAFE_INTEGER };
@@ -1107,7 +1259,7 @@ export function apply(ctx, rawConfig = {}) {
         st.baseRoute && st.baseRoute.provider === provider
           ? st.baseRoute
           : { provider, model: st.baseRoute?.model };
-      recordBreaker(from.provider, from.model, code, failure, cfg.breakerMinutes);
+      recordBreaker(from.provider, from.model, code, failure, cfg.breakerMinutes, cfg);
       st.tried.add(routeKey(from));
       /* 2026-12-09 定案（真机全链路取证后改的架构）：
        * 内容筛（422）在 step 内**只做一件事**——剥旧图 + 同模型重发一次。
@@ -1186,13 +1338,23 @@ export function apply(ctx, rawConfig = {}) {
         st.switches += 1;
         switchesTotal += 1;
         const whyLabel = chosen.why === "chain" ? "配置链" : "同模型换源";
+        const { kind: failKind } = classifyFailure(failure);
+        const passiveMs = (() => {
+          const s = routeSamples.get(`${actual.provider}\u0000${actual.model ?? ""}`);
+          return s && s.ttft.length >= 3 ? medianOf(s.ttft) : null;
+        })();
         recent.unshift({
           at: new Date().toISOString(),
           from: routeLabel(from),
           to: routeLabel(actual),
           code,
           status: failure?.status ?? null,
-          why: whyLabel
+          why: whyLabel,
+          explain: [
+            `失败分类：${failKind}（${code}${failure?.status ? ` / HTTP ${failure.status}` : ""}）`,
+            `排除：已试 ${st.tried.size} 条、熔断/限流中的候选跳过`,
+            `选中 ${routeLabel(actual)}（${whyLabel}${passiveMs !== null ? `，实测 TTFT 中位 ${passiveMs}ms` : ""}）`
+          ]
         });
         if (recent.length > 30) recent.length = 30;
         /* 非内容筛的失败：本回合结束、重发即生效——llm-retry 对那些码自有退避
@@ -1572,7 +1734,7 @@ export function apply(ctx, rawConfig = {}) {
     const actual = switchResult.selected ?? cand; // 宿主归一化后的真实路由
     rec.tried.add(routeKey(actual));
     rec.actedTurn = turn;
-    recordBreaker(from.provider, from.model, code, failure, cfg.breakerMinutes);
+    recordBreaker(from.provider, from.model, code, failure, cfg.breakerMinutes, cfg);
     st.tried.add(routeKey(actual));
     st.currentRoute = { provider: actual.provider, model: actual.model };
     st.override = { provider: actual.provider, model: actual.model, since: Date.now() };
@@ -1803,10 +1965,9 @@ export function apply(ctx, rawConfig = {}) {
     const now = Date.now();
     const alive = [];
     for (const [key, bk] of breakers) {
-      if (now >= bk.until) {
-        breakers.delete(key);
-        continue;
-      }
+      /* 0.12.0：过期的熔断记录不再删除——保留 hits 供状态机判定 half_open 与阶梯
+       * 递增（删掉就等于重置阶梯，下轮又要从 2 分钟重新爬）。只过滤展示。 */
+      if (now >= bk.until) continue;
       const i = key.indexOf("\u0000");
       alive.push({
         provider: key.slice(0, i),
@@ -2042,7 +2203,12 @@ export function apply(ctx, rawConfig = {}) {
         to: routeLabel(actual),
         code: "LATENCY_PROBE",
         status: null,
-        why: `延迟巡检（${routeLabel(chosen)} ${chosen.ms ?? "?"}ms）`
+        why: `延迟巡检（${routeLabel(chosen)} ${chosen.ms ?? "?"}ms）`,
+        explain: [
+          `探测不通：${cur.error ?? "失败"}`,
+          `排除：熔断/限流中的候选（健康不动 ${skipped.healthy} 条）`,
+          `选中 ${routeLabel(actual)}（${chosen.ms ?? "?"}ms，本轮实测最快）`
+        ]
       });
       if (recent.length > 30) recent.length = 30;
       warn(
@@ -2155,7 +2321,9 @@ export function apply(ctx, rawConfig = {}) {
     const cfg = getCfg().throttle;
     if (!cfg.enabled) return;
     const { rpm, windowMs, maxWaitMs } = cfg;
-    const slotKey = cfg.scope === "global" ? "__all__" : provider;
+    /* 0.12.0：窗口按「额度组」算——配了 providerGroups 时组内共享一个窗口
+     *（同账户多 key 才不会被误当成多份 40 RPM）；默认每个 provider 独立。 */
+    const slotKey = cfg.scope === "global" ? "__all__" : groupKeyOf(provider, getCfg());
     for (;;) {
       const now = Date.now();
       const times = (throttleWindows.get(slotKey) ?? []).filter((t) => now - t < windowMs);
@@ -2192,13 +2360,23 @@ export function apply(ctx, rawConfig = {}) {
       } catch {
         /* 节流自身出错绝不拦请求：放行，让失败逻辑照常处理 */
       }
+      /* 0.12.0 被动记账：真实请求的 TTFT 与成败都进样本（零额外请求成本）。 */
+      const t0 = Date.now();
+      let firstAt = null;
       let succeeded = false;
-      for await (const chunk of next()) {
-        if (chunk?.type === "finish" && (chunk.reason?.kind === "stop" || chunk.reason?.kind === "max-tokens")) {
-          succeeded = true;
+      try {
+        for await (const chunk of next()) {
+          if (firstAt === null) firstAt = Date.now();
+          if (chunk?.type === "finish" && (chunk.reason?.kind === "stop" || chunk.reason?.kind === "max-tokens")) {
+            succeeded = true;
+          }
+          yield chunk;
         }
-        yield chunk;
+      } catch (err) {
+        recordSample(provider, model, { ok: false, ttftMs: firstAt ? firstAt - t0 : null });
+        throw err;
       }
+      recordSample(provider, model, { ok: succeeded, ttftMs: firstAt ? firstAt - t0 : null });
       if (succeeded && provider && model) {
         const key = pairKey(provider, model);
         const bk = breakers.get(key);
@@ -2274,6 +2452,33 @@ export function apply(ctx, rawConfig = {}) {
         cooldowns: [...shiftCooldowns.entries()].map(([sessionId, rec]) => ({ sessionId, at: rec.at, to: rec.to }))
       },
       throttle: throttleStatus(),
+      /* 0.12.0：统一状态视图 + 被动样本（设置页展示「实测 TTFT / 成功率」） */
+      states: (() => {
+        const keys = new Set([...breakers.keys(), ...routeSamples.keys()]);
+        const rows = [];
+        for (const key of keys) {
+          const i = key.indexOf("\u0000");
+          const provider = key.slice(0, i);
+          const model = key.slice(i + 1);
+          const st = stateOf(provider, model);
+          if (st.state === "unknown") continue;
+          rows.push({ provider, model, ...st });
+        }
+        rows.sort((a, b) => String(a.state).localeCompare(String(b.state)) || String(a.provider).localeCompare(String(b.provider)));
+        return rows.slice(0, 40);
+      })(),
+      samples: [...routeSamples].slice(0, 40).map(([key, s]) => {
+        const i = key.indexOf("\u0000");
+        return {
+          provider: key.slice(0, i),
+          model: key.slice(i + 1),
+          medianTtftMs: medianOf(s.ttft),
+          ok: s.ok,
+          fail: s.fail,
+          fails: s.fails,
+          lastAt: s.lastAt
+        };
+      }),
       paths: { dataDir, configFile },
       logs: logLines.slice(-12)
     };

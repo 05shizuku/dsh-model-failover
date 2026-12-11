@@ -349,6 +349,15 @@ window.__ModuleLoader__.load({
           : autoShift.lastRun
             ? `开着 · 上次巡检 ${fmtWhen(autoShift.lastRun)}（没有要切的会话）`
             : '开着，等第一轮探测'
+      const samples = status.samples ?? []
+      const sampleFor = (r) => samples.find((s) => s.provider === r.provider && s.model === (r.model ?? ''))
+      const states = status.states ?? []
+      const statesText = states.length
+        ? `${states.length} 条异常/近期状态：${states
+            .slice(0, 3)
+            .map((s) => `${s.provider}/${s.model}:${s.state}`)
+            .join('、')}${states.length > 3 ? ' 等' : ''}`
+        : '都正常（无 open/rate_limited 端点）'
       const throttle = status.throttle ?? { enabled: false, rows: [] }
       const throttleRows = throttle.rows ?? []
       const throttleText = !throttle.enabled
@@ -428,6 +437,7 @@ window.__ModuleLoader__.load({
               ['模型延迟', latencyText],
               ['延迟巡检', autoShiftText],
               ['请求节流', throttleText],
+              ['调度状态', statesText],
               ['设置页覆盖', overrideKeys.length ? `${overrideKeys.length} 项（${overrideKeys.map((k) => (overrides[k] === null ? `${k}=关闭` : k)).join('、')}）` : '没有（全按默认）'],
               ['状态目录', status.paths?.dataDir ?? '—'],
             ],
@@ -452,6 +462,9 @@ window.__ModuleLoader__.load({
                       { style: C.sub },
                       `${e.why} · ${e.code}${e.status ? `（HTTP ${e.status}）` : ''} · ${fmtWhen(e.at)}`,
                     ),
+                    Array.isArray(e.explain) && e.explain.length
+                      ? h('div', { style: { ...C.sub, opacity: 0.7, paddingLeft: 8 } }, `↳ ${e.explain.join(' → ')}`)
+                      : null,
                   ),
                 ),
               ),
@@ -516,7 +529,9 @@ window.__ModuleLoader__.load({
                     h(
                       'div',
                       { style: C.sub },
-                      `${r.mode === 'catalog' ? '目录 RTT' : '真实请求首响应'} · ${fmtWhen(r.at)}${r.ok ? '' : ` · ${r.error ?? '失败'}`}`,
+                      `${r.mode === 'catalog' ? '目录 RTT' : '真实请求首响应'} · ${fmtWhen(r.at)}${r.ok ? '' : ` · ${r.error ?? '失败'}`}${
+                        sampleFor(r) ? ` · 实测 TTFT 中位 ${sampleFor(r).medianTtftMs}ms（近 ${sampleFor(r).ok} 次成功，成功率 ${Math.round((sampleFor(r).ok / Math.max(1, sampleFor(r).ok + sampleFor(r).fail)) * 100)}%）` : ''
+                      }`,
                     ),
                   ),
                 ),
