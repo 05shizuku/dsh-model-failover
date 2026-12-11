@@ -1603,6 +1603,77 @@ test("applyConfigPatch：throttle 校验（非法 scope 整键拒绝、合法值
   assert.equal("throttle" in reset.overrides, false, "null = 删键回落默认（默认关）");
 });
 
+test("阶梯熔断：同一端点连续 429 递增冷却（2min→10min→1h），成功一次清零", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, routes } = routeCtx({ services: { agents: { get: (id) => (id === "s1" ? agent : null) } } });
+  ctx.llm.stream = behaviorStream({ nvidia6: "ok", nvidia5: "ok" });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "nvidia5", model: "m" }],
+    contentFallback: null,
+    autoChain: false,
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  const statusOf = async () => {
+    const res = fakeRes();
+    await routes.get("/dsh-model-failover/status")({ method: "GET" }, res);
+    return JSON.parse(res.body);
+  };
+  // 第一次 429：nvidia6 熔断 = max(5min 配置, 2min 阶梯) = 5 分钟
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "nvidia6" });
+  const first = (await statusOf()).breakers.find((b) => b.provider === "nvidia6");
+  assert.ok(first, "第一次 429 记了熔断");
+  // 第二次 429：阶梯升到 10 分钟
+  await hooks.get("agent/request")[0]({ agent, turn: 2, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 2, provider: "nvidia6" });
+  const second = (await statusOf()).breakers.find((b) => b.provider === "nvidia6");
+  assert.equal(second.hits, 2, "连续命中 2 次");
+  assert.ok(second.restMs > 9 * 60_000, `阶梯升到 10 分钟（实际 ${Math.round(second.restMs / 60000)} 分钟）`);
+
+  // 成功请求（流正常结束）清零阶梯
+  const listener = hooks.get("llm/stream")[0];
+  const stream = listener({ provider: "nvidia6", model: "m" }, async function* () {
+    yield { type: "finish", reason: { kind: "stop" } };
+  });
+  for await (const _ of stream) { /* consume */ }
+  const after = (await statusOf()).breakers.find((b) => b.provider === "nvidia6");
+  assert.equal(after, undefined, "成功一次即清零，不再挂在熔断里");
+});
+
+test("429 冷却中不代发「继续」：那一发就是给上游阶梯 +1", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const controller = fakePromptController();
+  const { ctx, hooks } = fakeCtx({
+    services: { agents: { get: (id) => (id === "s1" ? agent : null) }, sessionController: controller },
+  });
+  ctx.llm.stream = behaviorStream({ nvidia6: "ok", nvidia5: "ok" });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "nvidia5", model: "m" }],
+    contentFallback: null,
+    autoChain: false,
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  // 制造 nvidia6 的 429 冷却
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "nvidia6" });
+
+  // 当前路由仍是 nvidia6（requestHeader 是落盘的权威归因）→ 截断续写不许代发
+  const coolingSession = { id: "s1", header: {}, requestHeader: () => ({ config: { provider: "nvidia6", model: "m" } }) };
+  makeEmitter(hooks, coolingSession)("turn/end", { turn: 2, reason: { kind: "max-tokens" } });
+  await flush();
+  assert.equal(controller.prompts.length, 0, "冷却中不代发（否则给阶梯 +1 命中）");
+
+  // 健康路由照常续写
+  const healthySession = { id: "s1", header: {}, requestHeader: () => ({ config: { provider: "nvidia5", model: "m" } }) };
+  makeEmitter(hooks, healthySession)("turn/end", { turn: 3, reason: { kind: "max-tokens" } });
+  await flush();
+  assert.equal(controller.prompts.length, 1, "健康路由照常续写");
+});
+
 test("resolveConfig：autoShift 默认与非法值回落", () => {
   assert.deepEqual(resolveConfig().autoShift, { enabled: false, cooldownMinutes: 30, maxPerRound: 3 }, "默认关");
   const cfg = resolveConfig({ autoShift: { enabled: true, cooldownMinutes: -5, maxPerRound: 999 } });

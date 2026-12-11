@@ -71,7 +71,7 @@ import {
 export const name = "dsh-model-failover";
 export const inject = ["llm", "webServer", "connection", "sessions", "sessionController", "agents"];
 
-const VERSION = "0.10.0"; /* 0.10.0：请求节流（throttle）——llm/stream 入口按 provider 做滑动窗口 RPM 限流（默认 40 次/60 秒），窗口满排队等滑出再发，从源头压掉免费层 429；0.9.1：429 限流感知 + 双切修复。0.9.0：延迟优先候选。0.8.0：延迟巡检自动切换。0.7.0：延迟探测。0.6.2：async 原子写 / 会话表 20 条 / 空 POST 不落盘 */
+const VERSION = "0.11.0"; /* 0.11.0：阶梯熔断（2min→10min→1h→1天，成功一次清零）+ 429 冷却中不代发「继续」+ 巡检把限流中的路由也当坏路线。0.10.0：请求节流——llm/stream 入口滑动窗口 RPM 限流（默认 40 次/60 秒），窗口满排队等滑出再发；0.9.1：429 限流感知 + 双切修复。0.9.0：延迟优先候选。0.8.0：延迟巡检自动切换。0.7.0：延迟探测。0.6.2：async 原子写 / 会话表 20 条 / 空 POST 不落盘 */
 
 /** 永不切换的失败码：这些失败换模型救不了，或者不该由我们替用户做主。 */
 const DEFAULT_IGNORE_CODES = Object.freeze([
@@ -837,17 +837,30 @@ export function apply(ctx, rawConfig = {}) {
    *  健康、真实请求连续 429，插件按延迟优先把它切成了首选）。 */
   const rateLimitedUntil = new Map();
 
-  /** 记一笔熔断：歇 breakerMinutes 分钟；provider 带 retryAfter 就按它扩延（封顶半小时）。 */
+  /* NVIDIA 免费层的惩罚是阶梯式的：分钟窗口内的 429 约 90s 恢复，但连续命中会在
+   * 滚动 24 小时窗口上累计升级（2min → 10min → 1h → 1 天），一次成功请求才清零。
+   * 固定 5 分钟熔断等于每 5 分钟回去撞一次、把上游阶梯越撞越高——这里跟它对齐：
+   * 同一端点连续失败递增冷却（以 breakerMinutes 为下限），成功一次清零。 */
+  const BREAKER_LADDER_MINUTES = Object.freeze([2, 10, 60, 1440]);
+
+  /** 记一笔熔断：连续失败按阶梯递增；provider 带 retryAfter 就按它扩延（封顶半小时）。 */
   function recordBreaker(provider, model, code, failure, breakerMinutes) {
     if (!provider || !model) return;
     const now = Date.now();
     const wait = Number(failure?.providerRetryAfterMs ?? 0);
     const extend = Number.isFinite(wait) && wait > 0 ? Math.min(wait, BREAKER_EXTEND_CAP_MS) : 0;
-    const until = Math.max(now + breakerMinutes * 60_000, now + extend);
-    breakers.set(pairKey(provider, model), {
+    const key = pairKey(provider, model);
+    const prev = breakers.get(key);
+    const hits = (prev?.hits ?? 0) + 1;
+    const ladder = BREAKER_LADDER_MINUTES[Math.min(hits - 1, BREAKER_LADDER_MINUTES.length - 1)];
+    /* 下限取用户配置的 breakerMinutes（0 = 不歇 → 用阶梯本身），不越过用户意图 */
+    const baseMs = breakerMinutes > 0 ? Math.max(breakerMinutes * 60_000, ladder * 60_000) : ladder * 60_000;
+    const until = Math.max(now + baseMs, now + extend);
+    breakers.set(key, {
       at: new Date().toISOString(),
       code: String(code ?? ""),
-      until
+      until,
+      hits
     });
     if (breakers.size > 400) {
       const oldest = breakers.keys().next().value;
@@ -1031,9 +1044,14 @@ export function apply(ctx, rawConfig = {}) {
       /* 内容筛救援不赌熔断中的源：连续 422 的回合再撞一个刚打过的端点只会体验更差，
        * 直接交给 contentFallback 终点兜底（普通失败仍赌——端点可能自己好了）。 */
       if (sameModelOnly) return undefined;
-      /* 全都歇着时挑「最早解除」的（0.9.1：原来挑第一个 = 永远赌链首）。429 风暴里
-       * 链首往往是最早被烧穿的那个，再赌它等于原地打转。 */
-      const pick = breakerFallbacks.sort((a, b) => a.breakerUntil - b.breakerUntil)[0];
+      /* 全都歇着时：链里的候选优先（尊重用户勾选的备选），链内再挑「最早解除」的——
+       * 429 风暴里链首往往是最早被烧穿的那个，再赌它等于原地打转；autoChain 找到的
+       * 同模型源只在链里一个都没有时才垫底。 */
+      const pick = breakerFallbacks.sort((a, b) => {
+        const ca = a.why === "chain" ? 0 : 1;
+        const cb = b.why === "chain" ? 0 : 1;
+        return ca - cb || a.breakerUntil - b.breakerUntil;
+      })[0];
       log(
         `${routeLabel(pick)} 还在熔断/限流里（${pick.breakerCode}，歇到 ` +
           `${new Date(pick.breakerUntil).toLocaleTimeString()}），但没有活着的备选，赌一把照试`
@@ -1487,16 +1505,22 @@ export function apply(ctx, rawConfig = {}) {
         rec.lastWhy = `剥旧图（${removed} 张）`;
         rec.lastTo = routeLabel(from);
         breakers.delete(pairKey(from.provider, from.model)); // 剥图就能过，端点本身没坏
-        rec.count += 1;
-        const text = cfg.autoContinue?.promptText ?? "继续";
-        warn(
-          `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}）——` +
-            `剥掉最旧的 ${removed} 张图（账本不动，请求里换占位），自动在原模型上接着跑`
-        );
-        queueContinue(sessionId, `screen-offload-${turn}-${rec.count}`, text, () => {
-          rec.count = Math.max(0, rec.count - 1);
-        });
-        return;
+        if (routeRateCooling(from.provider, from.model)) {
+          /* 图剥了但这条路由还在 429 冷却里：在原模型上重发只会给上游阶梯 +1 命中，
+           * 改走 ② 同模型换源（换别的 key 的同一个模型）。 */
+          log(`${routeLabel(from)} 剥了图但仍在 429 冷却里，改走同模型换源`);
+        } else {
+          rec.count += 1;
+          const text = cfg.autoContinue?.promptText ?? "继续";
+          warn(
+            `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}）——` +
+              `剥掉最旧的 ${removed} 张图（账本不动，请求里换占位），自动在原模型上接着跑`
+          );
+          queueContinue(sessionId, `screen-offload-${turn}-${rec.count}`, text, () => {
+            rec.count = Math.max(0, rec.count - 1);
+          });
+          return;
+        }
       }
     }
     /* ② 同模型换源（跨回合去重：rec.tried）；③ 都不行走兜底。
@@ -1625,6 +1649,21 @@ export function apply(ctx, rawConfig = {}) {
        * 拿到截断的部分结果继续往下走了——此时递「继续」给子会话，续写内容无人
        * 接收（错位）。子代理的截断由派发侧控制（任务说明里要求精炼输出）。 */
       if (session?.header?.origin === "subagent") return;
+      /* 当前路由在 429 冷却里：不代发「继续」——那一发就是给上游阶梯 +1 命中，
+       * 让冷却更久（这就是过去「越续写越 429」的放大器）。 */
+      const headerCfg = (() => {
+        try {
+          return typeof session?.requestHeader === "function" ? session.requestHeader()?.config : undefined;
+        } catch {
+          return undefined;
+        }
+      })();
+      if (headerCfg?.provider && routeRateCooling(headerCfg.provider, headerCfg.model)) {
+        log(
+          `会话 ${String(sessionId).slice(0, 14)}… 输出被截断，但当前路由 ${headerCfg.provider}/${headerCfg.model} 在 429 冷却里，不自动续写`
+        );
+        return;
+      }
       const turn = event.data?.turn;
 
       const rec = continuesBySession.get(sessionId) ?? { turn: undefined, count: 0 };
@@ -1774,6 +1813,7 @@ export function apply(ctx, rawConfig = {}) {
         model: key.slice(i + 1),
         code: bk.code,
         at: bk.at,
+        hits: bk.hits ?? 0,
         restMs: bk.until - now
       });
     }
@@ -1960,7 +2000,10 @@ export function apply(ctx, rawConfig = {}) {
         skipped.unmeasured += 1;
         continue;
       }
-      if (cur.ok) {
+      /* 探测通但该路由正在 429 冷却里（探测撞不到分钟窗口，真实请求刚撞过墙）——
+       * 也算「坏路线」，让巡检把它切走；否则新会话踩在限流 key 上只能等用户手动切。 */
+      const cooling = routeRateCooling(from.provider, from.model);
+      if (cur.ok && !cooling) {
         skipped.healthy += 1;
         continue;
       }
@@ -2138,17 +2181,42 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.on("llm/stream", (options, next) => {
     const provider = String(options?.provider ?? "");
+    const model = String(options?.model ?? "");
     /* waterfall 标准形状：返回包装后的 AsyncIterable，等许可再进入下游流。
-     * llm-retry 在外层，它的每次重试都会再次进入这里——重试也计入窗口，正确。 */
+     * llm-retry 在外层，它的每次重试都会再次进入这里——重试也计入窗口，正确。
+     * 顺带在流正常结束（stop / max-tokens）时清零该端点的阶梯命中：
+     * 「一次成功请求清零阶梯」——和上游的惩罚语义对齐。 */
     return (async function* throttleStream() {
       try {
         await acquireThrottleSlot(provider);
       } catch {
         /* 节流自身出错绝不拦请求：放行，让失败逻辑照常处理 */
       }
-      yield* next();
+      let succeeded = false;
+      for await (const chunk of next()) {
+        if (chunk?.type === "finish" && (chunk.reason?.kind === "stop" || chunk.reason?.kind === "max-tokens")) {
+          succeeded = true;
+        }
+        yield chunk;
+      }
+      if (succeeded && provider && model) {
+        const key = pairKey(provider, model);
+        const bk = breakers.get(key);
+        if (bk && bk.hits) breakers.set(key, { ...bk, hits: 0, until: 0 });
+      }
     })();
   });
+
+  /** 路线是否在「429 冷却」里（限流类熔断未到期，或 5 分钟限流窗口未过）。
+   *  冷却中不代发「继续」：那一发就是给上游阶梯 +1 命中。 */
+  function routeRateCooling(provider, model) {
+    if (!provider || !model) return false;
+    const key = pairKey(provider, model);
+    const bk = breakers.get(key);
+    if (bk && Date.now() < bk.until && /RATE_LIMIT|QUOTA|TOO_MANY|429/i.test(String(bk.code ?? ""))) return true;
+    const rl = rateLimitedUntil.get(key);
+    return Boolean(rl && Date.now() < rl);
+  }
 
   function throttleStatus() {
     const cfg = getCfg().throttle;
