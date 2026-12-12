@@ -1828,3 +1828,57 @@ test("applyConfigPatch：autoShift 校验（整键拒绝、null 回落）", () =
   assert.equal(reset.ok, true);
   assert.equal("autoShift" in reset.overrides, false, "null = 删键回落默认（默认是关）");
 });
+
+/* ---------------- 超时 + 图片挂死救援（2026-12-12） ----------------
+ * 真机取证：nvidia 的 glm 带图请求会挂住（不报错不返回），宿主 5 分钟 idle 超时后
+ * 才变成 TIMEOUT 失败。原逻辑直接换源，而链上其余 nvidia 账号同样挂在图上 → 逐个
+ * 烧 5 分钟 → 回合拖成十几到几十分钟。新分支：超时 + 会话里有图 → 先剥图、同路由
+ * 重试一次；没图可剥才走普通换源。 */
+
+test("超时救援：会话里有图 → 先剥图、同路由重试，不换源", async () => {
+  const session = fakeSession(6);
+  const controller = fakeSessionController();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, logs } = fakeCtx({
+    providers: ["a", "b"],
+    models: { a: ["m1"], b: ["m1"] },
+    services: { sessions: { get: () => session }, sessionController: controller, agents: fakeAgents(agent) }
+  });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "a", model: "m1" }, { provider: "b", model: "m1" }],
+    imageOffload: { maxImages: 4, maxBytes: 512 * 1024 }
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
+  const err = hooks.get("agent/request-error")[0];
+  const result = await err(
+    { agent, turn: 1, step: 1, provider: "a", failure: { code: "TIMEOUT", status: 408, message: "stream idle timeout" } },
+    async () => undefined,
+  );
+  await flush();
+  assert.deepEqual(result, { kind: "retry" }, "超时且能剥图 → 同路由重试（{kind:retry}）");
+  assert.equal(session.appends.length, 1, "写了一条 image/offload");
+  assert.equal(session.appends[0].type, "image/offload");
+  assert.equal(controller.selections.length, 0, "模型保住了，不换源");
+  assert.ok(logs.some((l) => l.includes("请求超时") && l.includes("剥掉最旧的 4 张")), "日志说明超时剥图");
+});
+
+test("超时救援：会话里没图 → 照常换源", async () => {
+  const session = fakeSession(0);
+  const controller = fakeSessionController();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks } = fakeCtx({
+    providers: ["a", "b"],
+    models: { a: ["m1"], b: ["m1"] },
+    services: { sessions: { get: () => session }, sessionController: controller, agents: fakeAgents(agent) }
+  });
+  apply(ctx, { dataDir: tempDir(), chain: [{ provider: "a", model: "m1" }, { provider: "b", model: "m1" }] });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
+  const err = hooks.get("agent/request-error")[0];
+  await err(
+    { agent, turn: 1, step: 1, provider: "a", failure: { code: "TIMEOUT", status: 408, message: "stream idle timeout" } },
+    async () => undefined,
+  );
+  await flush();
+  assert.deepEqual(controller.selections.map(routeOf), ["b/m1"], "没图可剥 → 正常换源");
+});

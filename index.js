@@ -1269,6 +1269,34 @@ export function apply(ctx, rawConfig = {}) {
        * 此刻去改 selection.current 只影响下一个 step，重发仍在原路由上白烧一次请求
        * （这正是过去「切了还是 422」的机械原因）。换源统一交给 turn 级救援。 */
       const screening = isContentScreeningFailure(failure);
+      /* ★ 2026-12-12 图片挂死救援：超时 + 会话里有图 → 先剥图、同路由重试一次。
+       * 背景（真机取证）：nvidia 的 glm 带图请求会挂住——不报错、不返回，等宿主 5 分钟
+       * idle 超时才有 failure（pi-ai 的 defaultStreamIdleTimeoutMs=300000）。原逻辑对
+       * 超时直接换源，而链上其余 nvidia 账号同样挂在图上 → 逐个烧 5 分钟 → 回合拖成
+       * 十几到几十分钟（实测 17:14 回合 729s 中止、17:36 回合 1667s 中止；裸调 API
+       * 纯文本 1.7s、带图 120s 超时，与体量无关）。剥图是「请求里换占位」不是删账——
+       * 与 422 救援同一条 image/offload 协议，账本一字不动。 */
+      const timeoutKind = classifyFailure(failure).kind;
+      if (!screening && timeoutKind === "timeout" && !st.offloadRetried) {
+        if (cfg.contentRescue?.enabled !== false && cfg.imageOffload?.enabled) {
+          let removed = 0;
+          try {
+            removed = tryOffloadImagesForAgent(ctx, agent, cfg.imageOffload, sessionId);
+          } catch (imageError) {
+            warn(`超时救援剥图失败（${imageError?.message ?? imageError}），跳过自动重试`);
+          }
+          if (removed > 0) {
+            st.offloadRetried = true;
+            breakers.delete(pairKey(from.provider, from.model)); // 剥图能解的话端点本身没坏
+            warn(
+              `${routeLabel(from)} 请求超时（${code || "TIMEOUT"}）——先剥掉最旧的 ${removed} 张图` +
+                `（请求里换占位，账本不动），同模型重试一遍；不换源`
+            );
+            return { kind: "retry" };
+          }
+        }
+        // 没图可剥：落到下面的普通换源流程
+      }
       /* 注意一处**故意的不对称**：子代理会话在这里照常换源（换路由不会造成错位——
        * 子代理的失败本来就该换条路把它跑完），但 turn 级的「代发继续」对子代理是
        * 关掉的（父代理已消费子代理的结果，续写会错位）。别顺手把两边改成一致。 */
