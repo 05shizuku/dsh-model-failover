@@ -326,7 +326,12 @@ export function resolveConfig(raw = {}) {
     imageOffload: {
       enabled: asBool(raw.imageOffload?.enabled, true),
       maxImages: asCount(raw.imageOffload?.maxImages, 4),
-      maxBytes: asCount(raw.imageOffload?.maxBytes, 512 * 1024)
+      maxBytes: asCount(raw.imageOffload?.maxBytes, 512 * 1024),
+      /* 2026-12-13（猫猫：每次会话清除上下文图片）：proactive=true 时在每个请求构造前
+       * 剥到 maxImages。背景：GLM 视觉路径挂死（裸调实测 text 571ms / 带图 45s 超时），
+       * maxImages=0 给 text-only 路线保命——请求永远不带图。剥图是 image/offload 永久
+       * 标注（占位符带只读路径，图还在盘上、工具可读），默认关（不改既有行为）。 */
+      proactive: asBool(raw.imageOffload?.proactive, false)
     },
     /* 2026-12-05 并入：输出截断自动续写。turn/end reason 为 max-tokens（回答被输出
      * token 上限截断）时自动往该会话递一条「继续」，替用户省掉手动发送；带连写
@@ -642,7 +647,12 @@ export function applyConfigPatch(overrides, patch) {
         bump(key, "imageOffload.maxBytes 要 0–67108864 的整数（字节）");
         continue;
       }
-      out[key] = { enabled, maxImages, maxBytes };
+      const proactive = v.proactive === void 0 ? false : v.proactive;
+      if (typeof proactive !== "boolean") {
+        bump(key, "imageOffload.proactive 要 true / false");
+        continue;
+      }
+      out[key] = { enabled, maxImages, maxBytes, proactive };
     } else if (key === "contentRescue") {
       const v = value && typeof value === "object" && !Array.isArray(value) ? value : null;
       if (!v || (v.enabled !== void 0 && typeof v.enabled !== "boolean")) {
@@ -1217,6 +1227,21 @@ export function apply(ctx, rawConfig = {}) {
    * 结果与 step 准备时固定的 selection 完全一致，改写一格就拒收整个回合。
    * 这里记下 baseRoute 供 request-error 归因，其余原样放行。 */
   ctx.on("agent/request", async (payload, next) => {
+    /* ★ 2026-12-13 主动剥图（猫猫：每次会话清除上下文图片）：proactive 时在每个请求
+     * 构造前剥到 maxImages。GLM 视觉路径挂死（裸调实测 text 571ms / 带图 45s 超时），
+     * maxImages=0 = 请求永远不带图（text-only 路线保命）；maxImages=N = 只留最新 N 张。
+     * 剥图走 image/offload 永久标注（占位符带只读路径，图还在盘上、工具可读）。 */
+    try {
+      const cfg0 = getCfg()
+      if (cfg0.imageOffload?.enabled && cfg0.imageOffload?.proactive) {
+        const agent0 = payload?.agent
+        const sid0 = agent0?.session?.id ?? agent0?.id
+        const n = tryOffloadImagesForAgent(ctx, agent0, cfg0.imageOffload, sid0)
+        if (n > 0) log(`主动剥图：剥掉最旧的 ${n} 张（maxImages=${cfg0.imageOffload.maxImages}）`)
+      }
+    } catch (e) {
+      warn(`主动剥图失败（${e?.message ?? e}），按原请求放行`)
+    }
     const resolved = await next();
     try {
       const st = stateFor(payload.agent?.id ?? "?", payload.turn ?? 0);

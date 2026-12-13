@@ -1882,3 +1882,49 @@ test("超时救援：会话里没图 → 照常换源", async () => {
   await flush();
   assert.deepEqual(controller.selections.map(routeOf), ["b/m1"], "没图可剥 → 正常换源");
 });
+
+/* ---------------- 主动剥图（2026-12-13，猫猫：每次会话清除上下文图片）----------------
+ * GLM 视觉路径挂死（裸调实测 text 571ms / 带图 45s 超时）。proactive=true 时在每个
+ * 请求构造前剥到 maxImages；maxImages=0 = 请求永远不带图。 */
+
+test('主动剥图：proactive=true 时请求前剥到 maxImages，maxImages=0 全剥', async () => {
+  const session = fakeSession(6);
+  const agent = fakeAgent('s1');
+  const { ctx, hooks, logs } = fakeCtx({
+    providers: ['a'],
+    models: { a: ['m1'] },
+    services: { sessions: { get: () => session }, sessionController: fakeSessionController(), agents: fakeAgents(agent) }
+  });
+  apply(ctx, { dataDir: tempDir(), imageOffload: { enabled: true, maxImages: 0, maxBytes: 512 * 1024, proactive: true } });
+  const req = hooks.get('agent/request')[0];
+  await req({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
+  await flush();
+  assert.equal(session.appends.length, 1, '请求前剥了一次');
+  assert.equal(session.appends[0].type, 'image/offload');
+  assert.equal(session.appends[0].data.targets[0].imageIndexes.length, 6, 'maxImages=0 全部 6 张剥掉');
+  assert.ok(logs.some((l) => l.includes('主动剥图')), '日志说明主动剥图');
+});
+
+test('主动剥图：proactive=false（默认）不动图片', async () => {
+  const session = fakeSession(6);
+  const agent = fakeAgent('s1');
+  const { ctx, hooks } = fakeCtx({
+    providers: ['a'],
+    models: { a: ['m1'] },
+    services: { sessions: { get: () => session }, sessionController: fakeSessionController(), agents: fakeAgents(agent) }
+  });
+  apply(ctx, { dataDir: tempDir() });
+  const req = hooks.get('agent/request')[0];
+  await req({ agent, turn: 1, step: 1 }, async () => ({ ...base }));
+  await flush();
+  assert.equal(session.appends.length, 0, '默认不动图片（行为不变）');
+});
+
+test('imageOffload.proactive 校验：非布尔整键拒绝', () => {
+  const bad = applyConfigPatch({}, { imageOffload: { proactive: 'yes' } });
+  assert.equal(bad.ok, false);
+  assert.deepEqual(bad.rejected, [{ key: 'imageOffload', why: 'imageOffload.proactive 要 true / false' }]);
+  const ok = applyConfigPatch({}, { imageOffload: { proactive: true, maxImages: 0 } });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.overrides.imageOffload.proactive, true);
+});
