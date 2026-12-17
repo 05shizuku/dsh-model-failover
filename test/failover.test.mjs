@@ -10,10 +10,12 @@
  */
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { apply, applyConfigPatch, classifyFailure, configToJson, resolveConfig } from "../index.js";
+import { apply, applyConfigPatch, classifyFailure, configToJson, createRecoveryCoordinator, isContentScreeningFailure, resolveConfig } from "../index.js";
+import { createRouteHealthStore } from "../route-health-store.js";
+import { createCandidateSelector } from "../candidate-selector.js";
 
 /** 临时数据目录：让 apply 别读真机 ~/.dsh/.dsh-model-failover/config.json 的覆盖层。 */
 const tempDirs = []
@@ -40,7 +42,7 @@ const flush = async (rounds = 8) => {
 function fakeCtx({ providers = [], models = {}, services = {} } = {}) {
   const hooks = new Map();
   const logs = [];
-  const effects = [];
+  const effects = []; // 0.16.1：存 disposer（注册时已执行 fn 收集），供生命周期测试调用
   const controller = {
     prompts: [],
     selectModel(args) {
@@ -67,15 +69,16 @@ function fakeCtx({ providers = [], models = {}, services = {} } = {}) {
     },
     get: (key) => merged[key] ?? null,
     effect(fn) {
-      effects.push(fn);
-      return fn();
+      const disposer = fn();
+      effects.push(disposer);
+      return disposer;
     },
     on(name, cb) {
       if (!hooks.has(name)) hooks.set(name, []);
       hooks.get(name).push(cb);
     }
   };
-  return { ctx, hooks, logs, controller, selections };
+  return { ctx, hooks, logs, controller, selections, effects };
 }
 
 /** 假 agent：真机 Agent 只有 id + session，**没有** model / model.select。
@@ -1285,7 +1288,9 @@ test("延迟探测接口形状：GET /latency 只读；GET /probe 405", async ()
 
 /* ---------------------------------------------------------------- 延迟巡检自动切换（0.8.0） */
 
-/** 按 provider 分流的假流：a 必死（流内 finish error），b 12ms、c 70ms 活；记录每次调用。 */
+/** 按 provider 分流的假流：a 必死（流内 finish error），b 12ms、c 70ms 活；记录每次调用。
+ *  0.13.1 起 fixture 用真实流形状：正文 chunk 之后必有 finish 终局（探测等终局定成败，
+ *  只发正文不发终局的流会被判「流意外结束」）。 */
 function streamSpy() {
   const calls = [];
   const fn = async function* (opts) {
@@ -1296,6 +1301,7 @@ function streamSpy() {
     }
     await sleep(opts.provider === "b" ? 12 : 70);
     yield { type: "text-delta", index: 0, text: "pong" };
+    yield { type: "finish", reason: { kind: "stop" } };
   };
   fn.calls = calls;
   return fn;
@@ -1445,6 +1451,7 @@ function behaviorStream(behavior) {
     }
     if (typeof b === "number") await sleep(b);
     yield { type: "text-delta", index: 0, text: "pong" };
+    yield { type: "finish", reason: { kind: "stop" } }; // 0.13.1：真实流形状必有终局
   };
 }
 
@@ -1927,4 +1934,1271 @@ test('imageOffload.proactive 校验：非布尔整键拒绝', () => {
   const ok = applyConfigPatch({}, { imageOffload: { proactive: true, maxImages: 0 } });
   assert.equal(ok.ok, true);
   assert.equal(ok.overrides.imageOffload.proactive, true);
+});
+
+/* ---------------------------------------------------------------- 0.13.1：真实流形状与并发边界（审查收尾） */
+
+/** 读 /status 的 JSON（新用例共用）。 */
+const statusJson = async (routes) => {
+  const res = fakeRes();
+  await routes.get("/dsh-model-failover/status")({ method: "GET" }, res);
+  return JSON.parse(res.body);
+};
+
+test("classifyFailure：本机出口故障（TRANSPORT/ECONNREFUSED/DNS）归 local，带 status 的传输错误不算", () => {
+  assert.equal(classifyFailure({ code: "TRANSPORT", message: "fetch failed" }).kind, "local");
+  assert.equal(classifyFailure({ code: "TRANSPORT", message: "connect ECONNREFUSED 127.0.0.1:7897" }).kind, "local");
+  assert.equal(classifyFailure({ code: "X", message: "getaddrinfo ENOTFOUND api.example.com" }).kind, "local");
+  assert.equal(classifyFailure({ code: "X", message: "EAI_AGAIN: temporary failure in name resolution" }).kind, "local");
+  assert.equal(classifyFailure({ code: "TRANSPORT", status: 502, message: "bad gateway" }).kind, "server", "带 HTTP status = 上游问题，仍按 server 走");
+  assert.equal(classifyFailure({ code: "TIMEOUT", message: "ETIMEDOUT" }).kind, "timeout", "超时仍归 timeout");
+});
+
+test("探测：usage → finish(error) 不再误判健康（先到的 chunk 不代表赢了）", async () => {
+  const { ctx, routes } = routeCtx({ providers: ["a"] });
+  ctx.llm.stream = async function* () {
+    yield { type: "usage", usage: { tokens: 1 } }; // 非错误 chunk：旧实现在这里就宣布成功
+    yield { type: "finish", reason: { kind: "error", failure: { code: "TRANSPORT", message: "fetch failed" } } };
+  };
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "a", model: "m1" }],
+    contentFallback: null,
+    latency: { enabled: false, timeoutMs: 5000, mode: "call", intervalMinutes: 0 },
+  });
+  const res = fakeRes();
+  await routes.get("/dsh-model-failover/probe")({ method: "POST" }, res);
+  const row = JSON.parse(res.body).latency.rows[0];
+  assert.equal(row.ok, false, "终局是 error 就是死路，不管中间 chunk 多好看");
+  assert.match(row.error, /TRANSPORT/);
+});
+
+test("探测：流结束没有终局 chunk 也不算通", async () => {
+  const { ctx, routes } = routeCtx({ providers: ["a"] });
+  ctx.llm.stream = async function* () {
+    yield { type: "text-delta", index: 0, text: "half" }; // 之后流直接断掉，没有 finish
+  };
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "a", model: "m1" }],
+    contentFallback: null,
+    latency: { enabled: false, timeoutMs: 5000, mode: "call", intervalMinutes: 0 },
+  });
+  const res = fakeRes();
+  await routes.get("/dsh-model-failover/probe")({ method: "POST" }, res);
+  const row = JSON.parse(res.body).latency.rows[0];
+  assert.equal(row.ok, false, "没等到终局就是没测通");
+});
+
+test("探测：tool-calls 终局算通，ms 取首个正文 chunk 的 TTFT", async () => {
+  const { ctx, routes } = routeCtx({ providers: ["a"] });
+  ctx.llm.stream = async function* () {
+    await sleep(20);
+    yield { type: "text-delta", index: 0, text: "p" };
+    yield { type: "finish", reason: { kind: "tool-calls" } };
+  };
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "a", model: "m1" }],
+    contentFallback: null,
+    latency: { enabled: false, timeoutMs: 5000, mode: "call", intervalMinutes: 0 },
+  });
+  const res = fakeRes();
+  await routes.get("/dsh-model-failover/probe")({ method: "POST" }, res);
+  const row = JSON.parse(res.body).latency.rows[0];
+  assert.equal(row.ok, true, "tool-calls 是正常成功终局");
+  assert.ok(row.ms >= 15, `ms 是 TTFT 而不是总耗时（实际 ${row.ms}ms）`);
+});
+
+test("被动样本：tool-calls 记成功；aborted 不计成败", async () => {
+  const { ctx, hooks, routes } = routeCtx({});
+  apply(ctx, { dataDir: tempDir(), chain: [], contentFallback: null, autoChain: false });
+  const listener = hooks.get("llm/stream")[0];
+  const consume = (provider, model, gen) =>
+    (async () => {
+      const stream = listener({ provider, model }, gen);
+      for await (const _ of stream) { /* consume */ }
+    })();
+  await consume("a", "m", async function* () {
+    yield { type: "text-delta", index: 0, text: "p" };
+    yield { type: "finish", reason: { kind: "tool-calls" } };
+  });
+  const s1 = (await statusJson(routes)).samples.find((s) => s.provider === "a");
+  assert.equal(s1.ok, 1, "tool-calls 算成功（agent 每步工具调用都以它收尾）");
+  assert.equal(s1.fail, 0);
+  await consume("a", "m", async function* () {
+    yield { type: "text-delta", index: 0, text: "p" };
+    yield { type: "finish", reason: { kind: "aborted" } };
+  });
+  const s2 = (await statusJson(routes)).samples.find((s) => s.provider === "a");
+  assert.equal(s2.ok, 1, "aborted 不加成功");
+  assert.equal(s2.fail, 0, "aborted 不计失败（用户中止不是端点的问题）");
+  await consume("a", "m", async function* () {
+    yield { type: "text-delta", index: 0, text: "p" };
+    yield { type: "finish", reason: { kind: "stop" } };
+  });
+  const s3 = (await statusJson(routes)).samples.find((s) => s.provider === "a");
+  assert.equal(s3.ok, 2, "stop 照常记成功");
+});
+
+test("探测隔离：xFailoverProbe 请求只计节流——不进被动样本、不清真实故障阶梯", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, routes } = routeCtx({ services: { agents: { get: (id) => (id === "s1" ? agent : null) } } });
+  const seen = [];
+  ctx.llm.stream = async function* (opts) {
+    seen.push({ ...opts });
+    yield { type: "text-delta", index: 0, text: "pong" };
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "nvidia6", model: "m" }],
+    contentFallback: null,
+    autoChain: false,
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  // nvidia6 真实 429 两次 → 阶梯 hits=2
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "nvidia6" });
+  await hooks.get("agent/request")[0]({ agent, turn: 2, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 2, provider: "nvidia6" });
+  assert.equal((await statusJson(routes)).breakers.find((b) => b.provider === "nvidia6").hits, 2);
+  // 三次真实探测（走 /probe → probeCallTarget）：请求必须带隔离标记
+  await routes.get("/dsh-model-failover/probe")({ method: "POST" }, fakeRes());
+  assert.ok(seen.length >= 1, "探测真的发了请求");
+  assert.equal(seen[0].xFailoverProbe, true, "探测请求带 xFailoverProbe 标记");
+  let mid = await statusJson(routes);
+  assert.equal(mid.samples.find((s) => s.provider === "nvidia6"), undefined, "探测不进被动样本（三次 ping 冒充不了真实中位数）");
+  assert.equal(mid.breakers.find((b) => b.provider === "nvidia6").hits, 2, "探测成功不清真实故障阶梯");
+  // 走 llm/stream 包装器的同款探测流（模拟其它调用方带标记）：同样隔离
+  const listener = hooks.get("llm/stream")[0];
+  const probeStream = listener({ provider: "nvidia6", model: "m", xFailoverProbe: true }, async function* () {
+    yield { type: "finish", reason: { kind: "stop" } };
+  });
+  for await (const _ of probeStream) { /* consume */ }
+  mid = await statusJson(routes);
+  assert.equal(mid.samples.find((s) => s.provider === "nvidia6"), undefined, "带标记的流一律不进样本");
+  // 真实请求照常记账 + 清零阶梯
+  const realStream = listener({ provider: "nvidia6", model: "m" }, async function* () {
+    yield { type: "text-delta", index: 0, text: "p" };
+    yield { type: "finish", reason: { kind: "stop" } };
+  });
+  for await (const _ of realStream) { /* consume */ }
+  const after = await statusJson(routes);
+  assert.equal(after.samples.find((s) => s.provider === "nvidia6").ok, 1, "真实请求照常进样本");
+  assert.equal(after.breakers.find((b) => b.provider === "nvidia6"), undefined, "真实成功清零阶梯");
+});
+
+test("请求节流：maxWaitMs 是总预算不是每轮上限（1000ms 窗口 + 50ms 预算 ≈ 50ms 放行）", async () => {
+  const { ctx, hooks } = fakeCtx({});
+  apply(ctx, { dataDir: tempDir(), throttle: { enabled: true, scope: "provider", rpm: 1, windowMs: 1000, maxWaitMs: 50 } });
+  const listener = hooks.get("llm/stream")[0];
+  const fire = () => {
+    const stream = listener({ provider: "p", model: "m" }, async function* () {
+      yield { type: "finish", reason: { kind: "stop" } };
+    });
+    return (async () => { for await (const _ of stream) {} })();
+  };
+  const t0 = Date.now();
+  await fire();
+  await fire(); // 第二个：窗口还有 ~1000ms 才滑出，总预算 50ms——旧实现会睡满 ~1002ms
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 400, `总等待封顶（实际 ${elapsed}ms；旧的每轮重算会拖到 ~1000ms）`);
+});
+
+test("请求节流：排队中 signal 中止立即放行，停止按钮不被排队拖住", async () => {
+  const { ctx, hooks } = fakeCtx({});
+  apply(ctx, { dataDir: tempDir(), throttle: { enabled: true, scope: "provider", rpm: 1, windowMs: 5000, maxWaitMs: 5000 } });
+  const listener = hooks.get("llm/stream")[0];
+  const ac = new AbortController();
+  let downstreamCalled = false;
+  const fire = (signal) => {
+    const stream = listener({ provider: "p", model: "m", signal }, async function* () {
+      downstreamCalled = true;
+      if (signal?.aborted) return; // 下游流自己处理中止
+      yield { type: "finish", reason: { kind: "stop" } };
+    });
+    return (async () => { for await (const _ of stream) {} })();
+  };
+  const p1 = fire();
+  const p2 = fire(ac.signal); // 排队：窗口 5000ms 内第 2 个请求
+  await sleep(30);
+  const tAbort = Date.now();
+  ac.abort();
+  await p2;
+  assert.ok(Date.now() - tAbort < 200, `中止后立即放行（实际 ${Date.now() - tAbort}ms）`);
+  assert.ok(downstreamCalled, "放行后进入下游流（由它自己处理 aborted）");
+  await p1;
+});
+
+test("本机出口故障（TRANSPORT）：不记端点熔断、不切路由，退避指数加长，真实成功复位", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, routes, logs } = routeCtx({ services: { agents: { get: (id) => (id === "s1" ? agent : null) } } });
+  ctx.llm.stream = behaviorStream({ nvidia5: "ok", nvidia6: "ok", a: "ok" });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "nvidia5", model: "m" }, { provider: "nvidia6", model: "m" }],
+    contentFallback: null,
+    autoChain: false,
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  const transportFailure = { code: "TRANSPORT", status: undefined, message: "fetch failed" };
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "a", failure: transportFailure });
+  assert.equal(agent.selects.length, 0, "本机问题不切路由（切了也是撞同一个墙）");
+  assert.equal((await statusJson(routes)).breakers.length, 0, "好端点不被本机问题拉黑");
+  await hooks.get("agent/request")[0]({ agent, turn: 2, step: 1 }, async () => ({ provider: "a", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 2, provider: "a", failure: transportFailure });
+  assert.ok(logs.some((l) => /全局退避到.*（60s，连续第 2 次）/.test(l)), "退避指数加长：30s → 60s");
+  // 任一路由真实成功 → 计数复位
+  const listener = hooks.get("llm/stream")[0];
+  const stream = listener({ provider: "nvidia5", model: "m" }, async function* () {
+    yield { type: "text-delta", index: 0, text: "p" };
+    yield { type: "finish", reason: { kind: "stop" } };
+  });
+  for await (const _ of stream) { /* consume */ }
+  await hooks.get("agent/request")[0]({ agent, turn: 3, step: 1 }, async () => ({ provider: "a", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 3, provider: "a", failure: transportFailure });
+  assert.ok(logs.some((l) => /连续第 1 次/.test(l)), "真实成功后退避计数复位（重新从 30s 起步）");
+});
+
+test("失败救援额度：completed/aborted 归还，不再一生只配 3 次", async () => {
+  const { agent, controller, hooks } = failureFixture();
+  for (let turn = 1; turn <= 3; turn += 1) {
+    await hooks.get("agent/request")[0]({ agent, turn, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+    await fireRequestError(hooks, { agent, turn, provider: "nvidia6" });
+    makeEmitter(hooks, agent)("turn/end", { turn, reason: { kind: "error", error: { code: "RATE_LIMIT", status: 429, message: "429" } } });
+    await flush();
+  }
+  assert.equal(controller.prompts.length, 3, "前三轮正常救援");
+  // 正常完成一轮 → 额度归还
+  makeEmitter(hooks, agent)("turn/end", { turn: 4, reason: { kind: "completed" } });
+  await flush();
+  await hooks.get("agent/request")[0]({ agent, turn: 5, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 5, provider: "nvidia6" });
+  makeEmitter(hooks, agent)("turn/end", { turn: 5, reason: { kind: "error", error: { code: "RATE_LIMIT", status: 429, message: "429" } } });
+  await flush();
+  assert.equal(controller.prompts.length, 4, "成功收尾后额度归还，第 4 次失败仍能救援");
+  // 用户中止同理
+  makeEmitter(hooks, agent)("turn/end", { turn: 6, reason: { kind: "aborted" } });
+  await flush();
+  await hooks.get("agent/request")[0]({ agent, turn: 7, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 7, provider: "nvidia6" });
+  makeEmitter(hooks, agent)("turn/end", { turn: 7, reason: { kind: "error", error: { code: "RATE_LIMIT", status: 429, message: "429" } } });
+  await flush();
+  assert.equal(controller.prompts.length, 5, "用户中止也归还额度（中止是用户意志，不是救援预算的消耗）");
+});
+
+test("延迟巡检：目的地还在独立限流窗口里时不切回去（熔断过期 ≠ 限流窗口结束）", async (t) => {
+  resetAgents();
+  const agent = fakeAgent("s1"); // 会话踩在死路 a/mDead 上
+  const agentB = fakeAgent("s2"); // 用来给 b/mB 记一笔真实 429
+  const stream = streamSpy(); // a 必死；b/c 探测健康
+  const { ctx, hooks, routes } = routeCtx({
+    services: { agents: { get: (id) => (id === "s1" ? agent : id === "s2" ? agentB : null) } },
+  });
+  ctx.llm.stream = stream;
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "b", model: "mB" }],
+    contentFallback: null,
+    autoChain: false,
+    autoShift: { enabled: true, cooldownMinutes: 30, maxPerRound: 3 },
+    latency: { enabled: false, timeoutMs: 5000, mode: "call", intervalMinutes: 0 },
+  });
+  // s1 钉在 a/mDead；s2 真实跑在 b/mB 上撞 429（breakerMinutes=1 → 熔断 2min 档；限流窗口固定 5min）
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "mDead" }));
+  await hooks.get("agent/request")[0]({ agent: agentB, turn: 1, step: 1 }, async () => ({ provider: "b", model: "mB" }));
+  await fireRequestError(hooks, { agent: agentB, turn: 1, provider: "b" });
+  assert.equal(agent.selects.length, 0, "s1 的这次失败流程不该切 s1（429 是 s2 记的）");
+  assert.equal(agentB.selects.length, 0, "b 没有备选，s2 不切");
+  // 快进 3 分钟：b 的熔断（2min）已过期，独立限流窗口（5min）还剩 2 分钟
+  const realNow = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now: realNow + 3 * 60_000 });
+  assert.ok(Date.now() >= realNow + 3 * 60_000 - 1000, "时间快进生效（否则这条用例什么都没测到）");
+  await routes.get("/dsh-model-failover/probe")({ method: "POST" }, fakeRes());
+  assert.equal(agent.selects.length, 0, "熔断过期了，但限流窗口没过——巡检不得把 s1 切到限流中的 b");
+  assert.equal(agentB.selects.length, 0, "s2 的健康路线不被动");
+});
+
+/* ---------------------------------------------------------------- 0.13.2：护栏旁路 / 分组往返 / 普通 422 / 账户组跨模型 */
+
+test("内容兜底不再旁路护栏：被 excludeProviders 排除的 contentFallback 不切", async () => {
+  const controller = fakeSessionController();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, logs } = fakeCtx({
+    providers: ["a"],
+    models: { a: ["m1"] },
+    services: { sessionController: controller, agents: fakeAgents(agent) }
+  });
+  apply(ctx, {
+    dataDir: tempDir(),
+    imageOffload: { enabled: false },
+    contentFallback: { provider: "b", model: "m9" },
+    excludeProviders: ["b"],
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m1" }));
+  makeEmitter(hooks, agent)("turn/end", { turn: 1, reason: { kind: "error", error: screening422() } });
+  await flush();
+  assert.equal(controller.selections.length, 0, "用户明确排除的兜底 provider 不许切");
+  assert.equal(controller.prompts.length, 0);
+  assert.ok(logs.some((l) => /内容兜底 b\/m9 当前不可用（被 excludeProviders 排除）/.test(l)), "日志给出可解释的原因");
+});
+
+test("内容兜底不再旁路护栏：限流窗口中的 contentFallback 不切", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1"); // 在 a/m1 上被筛
+  const agentB = fakeAgent("s2"); // 在 b/m9 上撞 429，给兜底记限流
+  const controller = fakeSessionController();
+  const { ctx, hooks, logs } = fakeCtx({
+    providers: ["a", "b"],
+    models: { a: ["m1"], b: ["m9"] },
+    services: { sessionController: controller, agents: { get: (id) => (id === "s1" ? agent : id === "s2" ? agentB : null) } }
+  });
+  apply(ctx, {
+    dataDir: tempDir(),
+    imageOffload: { enabled: false },
+    autoChain: false,
+    contentFallback: { provider: "b", model: "m9" },
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m1" }));
+  await hooks.get("agent/request")[0]({ agent: agentB, turn: 1, step: 1 }, async () => ({ provider: "b", model: "m9" }));
+  await fireRequestError(hooks, { agent: agentB, turn: 1, provider: "b" }); // b/m9 真实 429 → 限流窗口
+  makeEmitter(hooks, agent)("turn/end", { turn: 1, reason: { kind: "error", error: screening422() } });
+  await flush();
+  assert.equal(controller.selections.length, 0, "兜底在限流窗口里：切过去就是白撞，不切");
+  /* 429 会同时记熔断与独立限流窗口，护栏先命中熔断——两种文案都算挡住了 */
+  assert.ok(logs.some((l) => /内容兜底 b\/m9 当前不可用（(?:熔断中|限流窗口中)）/.test(l)));
+});
+
+test("providerGroups 往返：非空分组经 configToJson 再 resolveConfig 不丢（两种形状互通）", () => {
+  const cfg1 = resolveConfig({ providerGroups: [["nvidia", "nvida"], ["nvidia3"]] });
+  const json1 = configToJson(cfg1).providerGroups;
+  assert.ok(json1.length >= 3, "非空分组摊平成 {provider, group} 行");
+  const cfg2 = resolveConfig({ providerGroups: json1 });
+  assert.equal(cfg2.providerGroups.get("nvidia"), cfg2.providerGroups.get("nvida"), "同组语义在往返后保留");
+  assert.notEqual(cfg2.providerGroups.get("nvidia"), cfg2.providerGroups.get("nvidia3"), "不同组仍是不同组");
+  const json2 = configToJson(cfg2).providerGroups;
+  assert.deepEqual(json2, json1, "往返幂等（此前在这里整组静默丢失）");
+  // 对象形状直接吃；applyConfigPatch 两种都收
+  const cfg3 = resolveConfig({ providerGroups: [{ provider: "x", group: "acc1" }] });
+  assert.equal(cfg3.providerGroups.get("x"), "acc1");
+  const patched = applyConfigPatch({}, { providerGroups: [{ provider: "p", group: "g" }] });
+  assert.equal(patched.ok, true, "applyConfigPatch 接受对象形状");
+  const patchedArr = applyConfigPatch({}, { providerGroups: [["m", "n"]] });
+  assert.equal(patchedArr.ok, true, "applyConfigPatch 接受数组形状");
+});
+
+test("普通 422 不再当内容审查：不剥图、不换源、不代发、不记熔断", async () => {
+  assert.equal(
+    isContentScreeningFailure({ code: "PI_AI_ERROR", status: 422, message: "reasoning effort is not supported for this model" }),
+    false,
+    "配置错误类 422 不是内容审查"
+  );
+  assert.equal(
+    isContentScreeningFailure({ status: 422, message: '422: {"message":"input rejected by content safety screening"}' }),
+    true,
+    "有审查词的 422 照旧走内容救援"
+  );
+  const session = fakeSession(6);
+  const controller = fakeSessionController();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, routes, logs } = routeCtx({
+    services: { sessions: { get: () => session }, sessionController: controller, agents: fakeAgents(agent) }
+  });
+  apply(ctx, { dataDir: tempDir(), imageOffload: { enabled: true, maxImages: 2, maxBytes: 512 * 1024 } });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m1" }));
+  const plain422 = { code: "PI_AI_ERROR", status: 422, message: "reasoning effort is not supported for this model" };
+  await fireRequestError(hooks, { agent, turn: 1, provider: "a", failure: plain422 });
+  assert.equal(agent.selects.length, 0, "request-error 层不切换");
+  makeEmitter(hooks, agent)("turn/end", { turn: 1, reason: { kind: "error", error: plain422 } });
+  await flush();
+  assert.equal(session.appends.length, 0, "不剥图");
+  assert.equal(controller.selections.length, 0, "turn 级不换源");
+  assert.equal(controller.prompts.length, 0, "不代发「继续」");
+  assert.ok(logs.some((l) => /不是内容审查，按请求配置问题处理/.test(l)), "日志解释处理方式");
+});
+
+test("account 冷却升到 provider 级：组内兄弟换模型也进不了候选（不再绕过额度墙）", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, routes } = routeCtx({ services: { agents: fakeAgents(agent) } });
+  ctx.llm.stream = behaviorStream({ a: "ok", b: "ok", c: "ok" });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "b", model: "m2" }, { provider: "c", model: "m3" }],
+    contentFallback: null,
+    autoChain: false,
+    providerGroups: [["a", "b"]],
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m1" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "a", failure: { code: "ACCOUNT_QUOTA", status: 402, message: "Insufficient Balance" } });
+  assert.equal(agent.selects.length, 1);
+  assert.equal(agent.selects[0].provider, "c", "同组 b 换模型（m2≠m1）也被挡，切到组外的 c");
+  const st = await statusJson(routes);
+  const providerLock = st.breakers.find((r) => r.provider === "b" && r.model === "*");
+  assert.ok(providerLock, "b 的账户封锁以 provider 粒度可见（model=*）");
+
+  // 场景二：候选只有同组兄弟 → 整组冷却中就真的无路可切
+  resetAgents();
+  const agent2 = fakeAgent("s1");
+  const { ctx: c2, hooks: h2 } = fakeCtx({ providers: ["a", "b"], models: { a: ["m1"], b: ["m2"] }, services: { agents: fakeAgents(agent2) } });
+  c2.llm.stream = behaviorStream({ a: "ok", b: "ok" });
+  apply(c2, {
+    dataDir: tempDir(),
+    chain: [{ provider: "b", model: "m2" }],
+    contentFallback: null,
+    autoChain: false,
+    providerGroups: [["a", "b"]],
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await h2.get("agent/request")[0]({ agent: agent2, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m1" }));
+  await fireRequestError(h2, { agent: agent2, turn: 1, provider: "a", failure: { code: "ACCOUNT_QUOTA", status: 402, message: "Insufficient Balance" } });
+  assert.equal(agent2.selects.length, 0, "唯一候选也在额度组里：不切（切了也是同一面墙）");
+});
+
+test("全局退避真正生效：退避期内任何失败（含 5xx）都不记熔断不切换", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, routes, logs } = routeCtx({ services: { agents: fakeAgents(agent) } });
+  ctx.llm.stream = behaviorStream({ a: "ok", nvidia5: "ok" });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "nvidia5", model: "m" }],
+    contentFallback: null,
+    autoChain: false,
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  // 第一笔：本机出口故障 → 退避 30s
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "a", failure: { code: "TRANSPORT", status: undefined, message: "fetch failed" } });
+  assert.equal(agent.selects.length, 0);
+  // 第二笔：退避期内的 5xx——多半也是代理掐的，不记熔断不切换
+  await hooks.get("agent/request")[0]({ agent, turn: 2, step: 1 }, async () => ({ provider: "a", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 2, provider: "a", failure: { code: "SERVER", status: 500, message: "500" } });
+  assert.equal(agent.selects.length, 0, "退避期内不切换");
+  assert.equal((await statusJson(routes)).breakers.length, 0, "退避期内不记端点熔断");
+  assert.ok(logs.some((l) => /退避期内收到 server 失败/.test(l)), "日志说明为什么按住不动");
+});
+
+/* ---------------------------------------------------------------- 0.13.3：账户封锁边界与巡检护栏复用 */
+
+test("account 封锁对同模型候选同样生效：唯一候选是同组同模型时绝不赌", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, logs } = fakeCtx({
+    providers: ["a", "b"],
+    models: { a: ["m1"], b: ["m1"] },
+    services: { agents: fakeAgents(agent) }
+  });
+  ctx.llm.stream = behaviorStream({ a: "ok", b: "ok" });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "b", model: "m1" }],
+    contentFallback: null,
+    autoChain: false,
+    providerGroups: [["a", "b"]],
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m1" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "a", failure: { code: "ACCOUNT_QUOTA", status: 402, message: "Insufficient Balance" } });
+  assert.equal(agent.selects.length, 0, "b/m1 同模型同组：account 失败同时写的普通熔断不许截胡账户封锁，绝不切换");
+  assert.ok(!logs.some((l) => /赌一把照试/.test(l)), "不进「全都歇着时赌一把」名单");
+});
+
+test("延迟巡检：账户封锁中的健康路线不能当目的地", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1"); // 踩在死路 a/mDead 上
+  const agentB = fakeAgent("s2"); // 给 b/mB 记一笔真实 402
+  const stream = streamSpy(); // a/mDead 必死；b/mB 探测健康
+  const { ctx, hooks, routes } = routeCtx({
+    services: { agents: { get: (id) => (id === "s1" ? agent : id === "s2" ? agentB : null) } }
+  });
+  ctx.llm.stream = stream;
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "b", model: "mB" }],
+    contentFallback: null,
+    autoChain: false,
+    autoShift: { enabled: true, cooldownMinutes: 30, maxPerRound: 3 },
+    latency: { enabled: false, timeoutMs: 5000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "mDead" }));
+  await hooks.get("agent/request")[0]({ agent: agentB, turn: 1, step: 1 }, async () => ({ provider: "b", model: "mB" }));
+  await fireRequestError(hooks, { agent: agentB, turn: 1, provider: "b", failure: { code: "ACCOUNT_QUOTA", status: 402, message: "Insufficient Balance" } });
+  assert.equal(agentB.selects.length, 0, "s2 无组外候选不切");
+  await routes.get("/dsh-model-failover/probe")({ method: "POST" }, fakeRes());
+  assert.equal(agent.selects.length, 0, "b 探测健康但账户封锁中——巡检不得把 s1 切进去");
+  assert.equal(agentB.selects.length, 0, "s2 的路线不被动");
+});
+
+test("延迟巡检：本机退避期内手动探测也不触发切换", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const stream = streamSpy(); // a/mDead 必死、b/mB 健康——巡检若跑就会切
+  const { ctx, hooks, routes, logs } = routeCtx({ services: { agents: { get: (id) => (id === "s1" ? agent : null) } } });
+  ctx.llm.stream = stream;
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "b", model: "mB" }],
+    contentFallback: null,
+    autoChain: false,
+    autoShift: { enabled: true, cooldownMinutes: 30, maxPerRound: 3 },
+    latency: { enabled: false, timeoutMs: 5000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "mDead" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "a", failure: { code: "TRANSPORT", status: undefined, message: "fetch failed" } });
+  assert.equal(agent.selects.length, 0, "本机故障不切");
+  // 退避期内手动 /probe：数据照常刷新，但巡检评估直接早退
+  await routes.get("/dsh-model-failover/probe")({ method: "POST" }, fakeRes());
+  assert.equal(agent.selects.length, 0, "退避期内巡检不切换（后台心跳拦不住手动探测，入口必须自己拦）");
+  assert.ok(logs.some((l) => /本机出口退避期内，延迟巡检不评估/.test(l)), "日志说明早退原因");
+  assert.ok((await statusJson(routes)).latency.rows.length > 0, "探测数据照常刷新（只是不切）");
+});
+
+/* ---------------------------------------------------------------- 0.14.0：RecoveryCoordinator 状态机 */
+
+/** 状态机单测装置：固定时钟 + 消音日志。 */
+function recoveryFixture() {
+  let t = 1000;
+  const logs = [];
+  const warns = [];
+  const coordinator = createRecoveryCoordinator({
+    now: () => t,
+    log: (m) => logs.push(m),
+    warn: (m) => warns.push(m)
+  });
+  const tick = (ms = 1) => {
+    t += ms;
+  };
+  return { coordinator, tick, logs, warns };
+}
+
+test("状态机不变量 1：sessionId + turn + operationId 三元组不匹配的推进一律拒绝", () => {
+  const { coordinator } = recoveryFixture();
+  const op = coordinator.begin("s1", 5).operationId;
+  assert.equal(coordinator.stateOf("s1").state, "switching");
+
+  // 错 operationId / 错 turn / 错会话：全部拒绝，状态不动
+  assert.equal(coordinator.markSwitched("s1", 5, "recovery-999", { provider: "b", model: "m" }).ok, false, "错 opId 拒绝");
+  assert.equal(coordinator.markSwitched("s1", 6, op, { provider: "b", model: "m" }).ok, false, "错 turn 拒绝");
+  assert.equal(coordinator.stateOf("s1").state, "switching", "被拒的推进不改状态");
+  // 正确三元组：推进成功
+  assert.equal(coordinator.markSwitched("s1", 5, op, { provider: "b", model: "m" }).ok, true);
+  assert.equal(coordinator.stateOf("s1").state, "switched");
+
+  // 终态后同 opId 的推进也拒绝（failed/succeeded 不可再生）
+  coordinator.beginContinue("s1", 5, op);
+  assert.equal(coordinator.finish("s1", 5, "succeeded").ok, true);
+  assert.equal(coordinator.beginContinue("s1", 5, op).ok, false, "succeeded 后不许再 continuing");
+  // 旧回合的迟来收尾拒绝
+  assert.equal(coordinator.finish("s1", 99, "succeeded").ok, false, "远未来的 turn 收尾拒绝");
+});
+
+test("状态机不变量 2：只有真正完成路由切换（switched）才允许进 continuing", () => {
+  const { coordinator } = recoveryFixture();
+  const op = coordinator.begin("s1", 3).operationId;
+  // switching 中就想代发：拒绝
+  const refused = coordinator.beginContinue("s1", 3, op);
+  assert.equal(refused.ok, false);
+  assert.match(refused.why, /未确认完成路由切换/);
+  // 切换失败（宿主拒收/超时）：failed 是终态，同样不许代发
+  coordinator.markSwitchFailed("s1", 3, op, "宿主拒收");
+  assert.equal(coordinator.beginContinue("s1", 3, op).ok, false, "failed 不许续跑");
+  // 走完整链：switched 之后才放行
+  const op2 = coordinator.begin("s1", 3).operationId; // 新操作（作废 failed 终态）
+  coordinator.markSwitched("s1", 3, op2, { provider: "b", model: "m" });
+  assert.equal(coordinator.beginContinue("s1", 3, op2).ok, true, "switched 才能进 continuing");
+  assert.equal(coordinator.stateOf("s1").state, "continuing");
+});
+
+test("状态机不变量 3：手动换模型作废操作、晚到确认只审计不覆盖", () => {
+  const { coordinator, warns } = recoveryFixture();
+  // 手动换模型：switched 状态被作废成 cancelled，后续推进全拒
+  const op = coordinator.begin("s1", 7).operationId;
+  coordinator.markSwitched("s1", 7, op, { provider: "b", model: "m" });
+  coordinator.cancel("s1", "manual-route-change");
+  assert.equal(coordinator.stateOf("s1").state, "cancelled");
+  assert.equal(coordinator.beginContinue("s1", 7, op).ok, false, "cancelled 后不许代发");
+  assert.equal(coordinator.markSwitched("s1", 7, op, { provider: "c", model: "m" }).ok, false, "cancelled 后不许再推进");
+
+  // 晚到确认：新操作（新 opId）已就位后，旧 opId 的宿主确认不得推进/覆盖
+  const opNew = coordinator.begin("s1", 8).operationId; // 新回合/新操作
+  coordinator.markSwitched("s1", 8, opNew, { provider: "d", model: "m" });
+  const late = coordinator.reconcileLate("s1", 7, op, { ok: true, result: { selected: { provider: "b", model: "m" } } });
+  assert.equal(late.ok, false, "晚到确认不推进");
+  assert.equal(late.audited, true, "只进审计");
+  assert.equal(coordinator.stateOf("s1").state, "switched", "新操作状态不被覆盖");
+  assert.equal(coordinator.stateOf("s1").switchedTo.provider, "d", "更新的会话选择原样保留");
+  assert.ok(
+    warns.some((w) => /晚到.*(不推进|按当前权威路由做对账写回)/.test(w)),
+    "审计日志可追溯（插件状态不推进；宿主侧交由权威路由对账）"
+  );
+
+  // 超时放弃后宿主才成功（同 opId、无新操作）：只审计，状态保持 failed
+  coordinator.begin("s2", 1);
+  const op2 = coordinator.stateOf("s2").operationId;
+  coordinator.markSwitchFailed("s2", 1, op2, "宿主 2500ms 内没确认切换");
+  const late2 = coordinator.reconcileLate("s2", 1, op2, { ok: true, result: { selected: { provider: "x", model: "m" } } });
+  assert.equal(late2.ok, false, "超时后晚到的成功确认不推进（宁保守，让用户重发对齐）");
+  assert.equal(coordinator.stateOf("s2").state, "failed");
+});
+
+test("状态机：同 (turn, opId) begin 幂等复用；新操作自动作废未决旧操作", () => {
+  const { coordinator, logs } = recoveryFixture();
+  const op1 = coordinator.begin("s1", 4).operationId;
+  const again = coordinator.begin("s1", 4, op1);
+  assert.equal(again.reused, true, "同三元组幂等复用，不重复作废");
+  // 未决的 switching 被新操作作废
+  const op2 = coordinator.begin("s1", 5).operationId;
+  assert.equal(coordinator.stateOf("s1").operationId, op2);
+  assert.equal(coordinator.stateOf("s1").state, "switching");
+  // 旧 opId 的一切推进被拒（已作废）
+  assert.equal(coordinator.markSwitched("s1", 4, op1, { provider: "b", model: "m" }).ok, false);
+  assert.ok(logs.some((l) => /被新操作.*作废/.test(l)), "作废有日志");
+  // cap：只淘汰最早的终态记录，活跃记录永不丢
+  coordinator.markSwitched("s1", 5, op2, { provider: "b", model: "m" });
+  coordinator.finish("s1", 5, "succeeded");
+  for (let i = 10; i < 230; i++) {
+    const op = coordinator.begin(`gen${i}`, i).operationId;
+    coordinator.markSwitched(`gen${i}`, i, op, { provider: "b", model: "m" });
+    coordinator.finish(`gen${i}`, i, "succeeded");
+  }
+  coordinator.cap(50);
+  assert.ok(coordinator.stateOf("s1") === null, "s1 是最早的终态记录：cap 后被淘汰（预期行为）");
+  assert.ok(coordinator.activeCount() === 0, "全终态时活跃数 0");
+  // 活跃记录不被 cap 淘汰
+  coordinator.begin("live", 1);
+  for (let i = 300; i < 400; i++) {
+    const op = coordinator.begin(`gen${i}`, i).operationId;
+    coordinator.finish(`gen${i}`, i, "failed");
+  }
+  coordinator.cap(50);
+  assert.ok(coordinator.stateOf("live"), "switching 中的活跃记录不被 cap 淘汰");
+  assert.equal(coordinator.stateOf("live").state, "switching");
+});
+
+test("端到端：排队中的自动续跑被手动换模型作废——不覆盖更新的会话选择", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks, controller } = fakeCtx({
+    services: { agents: { get: (id) => (id === "s1" ? agent : null) } }
+  });
+  ctx.llm.stream = behaviorStream({ nvidia6: "ok", nvidia5: "ok" });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "nvidia5", model: "m" }],
+    contentFallback: null,
+    autoChain: false,
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "nvidia6" });
+  assert.equal(agent.selects.length, 1, "已切到 nvidia5（switched）");
+  // turn/end error → scheduleFailureContinue 排队（setTimeout 0，先不 flush）
+  makeEmitter(hooks, agent)("turn/end", { turn: 1, reason: { kind: "error", error: { code: "RATE_LIMIT", status: 429, message: "429" } } });
+  // 排队这一拍里用户手动换了模型（agent/request 记账发现 baseRoute 变化 → cancel）
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 2 }, async () => ({ provider: "deepseek-account", model: "flash" }));
+  await flush();
+  assert.equal(controller.prompts.length, 0, "手动换模型后的选择不被排队中的「继续」覆盖");
+});
+
+test("端到端：宿主拒收切换 → 状态机 failed → 不代发「继续」", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const controller = fakeSessionController({ withSelect: true });
+  controller.selectModel = async () => {
+    throw new Error("session/model-unavailable");
+  };
+  const { ctx, hooks } = fakeCtx({
+    services: { sessionController: controller, agents: fakeAgents(agent) }
+  });
+  ctx.llm.stream = behaviorStream({ nvidia6: "ok", nvidia5: "ok" });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "nvidia5", model: "m" }],
+    contentFallback: null,
+    autoChain: false,
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "nvidia6" });
+  assert.equal(agent.selects.length, 0, "宿主拒收：没切成功");
+  makeEmitter(hooks, agent)("turn/end", { turn: 1, reason: { kind: "error", error: { code: "RATE_LIMIT", status: 429, message: "429" } } });
+  await flush();
+  assert.equal(controller.prompts.length, 0, "failed 状态不许进 continuing（不变量 2 端到端）");
+});
+
+/* ---------------------------------------------------------------- 0.14.1：uncertain 未决与宿主副作用对账 */
+
+test("状态机 uncertain：超时未决、宽容期内禁止新操作、晚到确认按事实推进", () => {
+  const { coordinator, tick } = recoveryFixture();
+  const op = coordinator.begin("s1", 2).operationId;
+  coordinator.markUncertain("s1", 2, op, "宿主 2500ms 内没确认切换");
+  assert.equal(coordinator.stateOf("s1").state, "uncertain", "超时不是 failed：宿主可能仍在写入");
+  // 宽容期内新操作被拒（此刻切换 = 与晚到写入的双写竞态）
+  const refused = coordinator.begin("s1", 3);
+  assert.equal(refused.ok, false);
+  assert.equal(refused.why, "uncertain-in-flight");
+  // 晚到确认成功且操作仍有效：按实际宿主路由推进（承认事实）
+  const ack = coordinator.reconcileLate("s1", 2, op, { ok: true, result: { selected: { provider: "b", model: "m1" } } });
+  assert.equal(ack.lateConfirmed, true, "uncertain + 晚到成功 = 按事实推进");
+  assert.equal(coordinator.stateOf("s1").state, "switched");
+  assert.equal(coordinator.stateOf("s1").switchedTo.provider, "b", "switchedTo 记宿主实际写入的路由");
+  assert.equal(coordinator.beginContinue("s1", 2, op).ok, true, "推进为 switched 后恢复续跑资格");
+});
+
+test("状态机 uncertain：宽容期过后允许新操作接手；cancelled 后晚到确认带出 authorityRoute", () => {
+  const { coordinator, tick } = recoveryFixture();
+  const op1 = coordinator.begin("s1", 1).operationId;
+  coordinator.markUncertain("s1", 1, op1, "timeout");
+  tick(30_001); // 超出宽容期：宿主大概率挂死，调度不能被永久钉住
+  const op2 = coordinator.begin("s1", 2);
+  assert.equal(op2.ok, true, "宽容期后允许新操作接手（晚到确认仍会被对账）");
+  // cancelled + manualRoute：晚到确认只审计，authorityRoute 交回调用方做对账
+  coordinator.begin("s2", 5);
+  const op = coordinator.stateOf("s2").operationId;
+  coordinator.markSwitched("s2", 5, op, { provider: "b", model: "m1" });
+  coordinator.cancel("s2", "manual-route-change", { provider: "manual", model: "m9" });
+  const ack = coordinator.reconcileLate("s2", 5, op, { ok: true, result: { selected: { provider: "b", model: "m1" } } });
+  assert.equal(ack.ok, false, "被作废的操作不推进");
+  assert.equal(ack.audited, true);
+  assert.deepEqual(ack.authorityRoute, { provider: "manual", model: "m9" }, "authorityRoute（cancel 传入的手动路由）交回调用方做受控对账");
+});
+
+test("权威路由（0.14.2）：跨操作继承、有效切换升级、终态后再次手动也更新版本", () => {
+  const { coordinator } = recoveryFixture();
+  // 无记录时观察被忽略（没有恢复操作就没有晚到风险）
+  assert.equal(coordinator.observeManualRoute("ghost", { provider: "x", model: "m" }).ok, false);
+  // 场景：手动选择 → 取消 → 再次手动换模型，权威路由必须跟上最后一次（补偿目标不能停在旧选择）
+  coordinator.begin("s1", 1);
+  coordinator.cancel("s1", "manual-route-change", { provider: "manual", model: "m9" });
+  assert.deepEqual(coordinator.stateOf("s1").authorityRoute, { provider: "manual", model: "m9" });
+  assert.equal(coordinator.stateOf("s1").authorityVersion, 1);
+  const again = coordinator.cancel("s1", "manual-route-change", { provider: "manual", model: "m10" });
+  assert.equal(again.alreadyDead, true, "终态不再重复作废");
+  assert.equal(again.authorityChanged, true, "但权威路由必须更新");
+  assert.deepEqual(coordinator.stateOf("s1").authorityRoute, { provider: "manual", model: "m10" }, "补偿目标 = 最后一次手动选择");
+  assert.equal(coordinator.stateOf("s1").authorityVersion, 2);
+  // 有效新切换升级权威（宽容期后新操作接管 → 晚到对账以它为目标）
+  const op2 = coordinator.begin("s1", 2).operationId;
+  assert.deepEqual(coordinator.stateOf("s1").authorityRoute, { provider: "manual", model: "m10" }, "新操作继承权威路由");
+  coordinator.markSwitched("s1", 2, op2, { provider: "new", model: "m2" });
+  assert.deepEqual(coordinator.stateOf("s1").authorityRoute, { provider: "new", model: "m2" }, "有效新切换升级权威");
+  assert.equal(coordinator.stateOf("s1").authorityVersion, 3);
+  // 旧操作晚到：authorityRoute = 新操作的路由（不是 null——0.14.1 的盲区）
+  const late = coordinator.reconcileLate("s1", 1, "recovery-2", { ok: true, result: { selected: { provider: "old", model: "m1" } } });
+  assert.deepEqual(late.authorityRoute, { provider: "new", model: "m2" }, "对账目标 = 当前权威路由（覆盖宽容期后接管场景）");
+});
+
+/** 0.14.1/0.14.2 宿主级夹具：selectModel 在 deferred resolve 时才真正写入会话路由——
+ *  模拟真机副作用时序「插件超时放弃 ≠ 宿主没写」。hangPattern 按调用次序决定哪几次
+ *  挂起（慢端点/飞行中的对账写入），未挂起的调用立即写入并 resolve；
+ *  settle() = 宿主晚到完成一次副作用。 */
+function deferredSessionController(hangPattern = [true]) {
+  let route = null;
+  const pending = [];
+  let callIdx = 0;
+  const controller = {
+    prompts: [],
+    selections: [],
+    get route() {
+      return route;
+    },
+    selectModel(args) {
+      controller.selections.push({ ...args });
+      const shouldHang = callIdx < hangPattern.length ? hangPattern[callIdx] === true : false;
+      callIdx += 1;
+      if (shouldHang) {
+        return new Promise((resolve) => {
+          pending.push({ args, resolve });
+        });
+      }
+      route = { provider: args.provider, model: args.model };
+      return Promise.resolve({ selected: { ...route } });
+    },
+    prompt(args) {
+      controller.prompts.push(args);
+    },
+    settle() {
+      const d = pending.shift();
+      if (!d) return;
+      route = { provider: d.args.provider, model: d.args.model };
+      d.resolve({ selected: { ...route } });
+    }
+  };
+  return controller;
+}
+
+test("宿主副作用对账：手动选择在先、旧操作晚到写入 → 补偿把会话写回用户选择", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const controller = deferredSessionController();
+  const { ctx, hooks, logs } = fakeCtx({
+    providers: ["a", "b", "manual"],
+    models: { a: ["m0"], b: ["m1"], manual: ["m9"] },
+    services: { sessionController: controller, agents: fakeAgents(agent) }
+  });
+  ctx.llm.stream = behaviorStream({ b: "ok", manual: "ok" });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "b", model: "m1" }],
+    contentFallback: null,
+    autoChain: false,
+    routeSwitchTimeoutMs: 40, // 缩短 selectModel 确认等待（内部键）
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m0" }));
+  // ① 429 失败 → 切 b/m1：selectModel 挂起（宿主慢），40ms 后插件判「未决」而非失败
+  const errPromise = fireRequestError(hooks, { agent, turn: 1, provider: "a", failure: { code: "RATE_LIMIT", status: 429, message: "429" } });
+  await flush();
+  // ② 用户在旧操作未决时手动换模型（记账发现路由变化 → cancel + 记下权威路由 manual/m9）
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 2 }, async () => ({ provider: "manual", model: "m9" }));
+  // ③ 宿主晚到完成：副作用发生（会话路由被写成 b/m1），插件收到晚到确认
+  controller.settle();
+  await errPromise;
+  await flush();
+  // ④ 对账 worker：插件用同一合法通道把会话写回权威路由 manual/m9
+  assert.ok(controller.selections.some((s) => s.provider === "manual" && s.model === "m9"), "对账写回发出了 manual/m9");
+  assert.equal(controller.route.provider, "manual", "最终会话路由 = 用户的手动选择（旧操作的副作用被对账纠偏）");
+  assert.ok(logs.some((l) => /路由对账完成：会话已恢复到 manual\/m9/.test(l)), "对账完成日志可追溯");
+});
+
+test("宿主副作用对账：宽容期后新操作已接管，旧操作晚到写入 → 恢复新操作路由", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const controller = deferredSessionController([true]); // 只有旧操作（b/m1）挂起
+  const { ctx, hooks, logs } = fakeCtx({
+    providers: ["a", "b", "c"],
+    models: { a: ["m0"], b: ["m1"], c: ["m2"] },
+    services: { sessionController: controller, agents: fakeAgents(agent) }
+  });
+  ctx.llm.stream = behaviorStream({ b: "ok", c: "ok" });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "b", model: "m1" }, { provider: "c", model: "m2" }],
+    contentFallback: null,
+    autoChain: false,
+    routeSwitchTimeoutMs: 40,
+    routeSwitchUncertainGraceMs: 20, // 宽容期缩短：40ms 超时 + 20ms 后允许新操作接手
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m0" }));
+  // ① 旧操作切 b/m1：挂起 → 40ms 超时 → uncertain
+  const err1 = fireRequestError(hooks, { agent, turn: 1, provider: "a", failure: { code: "RATE_LIMIT", status: 429, message: "429" } });
+  await err1;
+  // ② b/m1 落地（记账路由变化，override 不存在 → 只观察权威路由，宽容期 20ms 已过）
+  await hooks.get("agent/request")[0]({ agent, turn: 2, step: 1 }, async () => ({ provider: "b", model: "m1" }));
+  // ③ 新失败从 b/m1 发起 → 唯一其他候选 c/m2：新操作立即写入并 markSwitched（权威 = c/m2）
+  await hooks.get("agent/request-error")[0](
+    { agent, turn: 2, step: 1, provider: "b", failure: { code: "RATE_LIMIT", status: 429, message: "429" } },
+    async () => undefined
+  );
+  assert.equal(controller.route.provider, "c", "新操作已切换到 c/m2");
+  // ④ 旧操作（b/m1）晚到完成：副作用发生，会话路由被覆盖成 b/m1
+  controller.settle();
+  await flush();
+  // ⑤ 对账 worker：以当前权威路由（c/m2，而非 null 的 manualRoute）写回
+  assert.ok(controller.selections.some((s) => s.provider === "c" && s.model === "m2"), "对账写回发出了 c/m2");
+  assert.equal(controller.route.provider, "c", "最终路由 = 新操作的路由（旧操作晚到写入被纠偏）");
+  assert.ok(logs.some((l) => /路由对账完成：会话已恢复到 c\/m2/.test(l)), "对账以新操作的权威路由为目标");
+});
+
+test("宿主副作用对账：对账飞行中再次手动选择 → 恢复最后一次手动路由", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const controller = deferredSessionController([true, true]); // 旧操作挂起 + 第一轮对账写入挂起
+  const { ctx, hooks, logs } = fakeCtx({
+    providers: ["a", "b", "manual"],
+    models: { a: ["m0"], b: ["m1"], manual: ["m9", "m10"] },
+    services: { sessionController: controller, agents: fakeAgents(agent) }
+  });
+  ctx.llm.stream = behaviorStream({ b: "ok" });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "b", model: "m1" }],
+    contentFallback: null,
+    autoChain: false,
+    routeSwitchTimeoutMs: 40,
+    routeSwitchUncertainGraceMs: 20,
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m0" }));
+  // ① 旧操作切 b/m1 挂起 → 超时 → uncertain
+  const err1 = fireRequestError(hooks, { agent, turn: 1, provider: "a", failure: { code: "RATE_LIMIT", status: 429, message: "429" } });
+  await err1;
+  // ② 用户手动选 manual/m9（权威 v1）
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 2 }, async () => ({ provider: "manual", model: "m9" }));
+  // ③ 旧操作晚到写入 b/m1 → 对账入队 → 第一轮写 manual/m9 挂起（对账飞行中）
+  controller.settle();
+  await flush();
+  assert.equal(controller.route.provider, "b", "晚到写入把会话覆盖成 b/m1（对账尚未落定）");
+  // ④ 对账飞行中用户再换 manual/m10（权威 v2）
+  await hooks.get("agent/request")[0]({ agent, turn: 2, step: 1 }, async () => ({ provider: "manual", model: "m10" }));
+  // ⑤ 第一轮对账落定：写回的是 m9（过期）→ 版本检查发现 v2 ≠ v1 → 用最新权威再写一轮
+  controller.settle();
+  await flush();
+  assert.ok(controller.selections.some((s) => s.provider === "manual" && s.model === "m10"), "版本轮询用最新权威路由再写");
+  assert.equal(controller.route.provider, "manual", "最终路由 = 最后一次手动选择 m10");
+  assert.equal(controller.route.model, "m10");
+  assert.ok(logs.some((l) => /对账期间权威路由变化/.test(l)), "版本变化有日志");
+  assert.ok(logs.some((l) => /路由对账完成：会话已恢复到 manual\/m10/.test(l)), "最终对账完成");
+});
+
+test("宽容期闸门：uncertain 未决时新失败不发起新切换（begin 拒绝必须拦住实际动作）", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const controller = deferredSessionController([true]); // 第一次 selectModel 永久 pending（本用例不 settle）
+  const { ctx, hooks, logs } = fakeCtx({
+    services: { sessionController: controller, agents: fakeAgents(agent) }
+  });
+  ctx.llm.stream = behaviorStream({ b: "ok", c: "ok" });
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "b", model: "m1" }, { provider: "c", model: "m2" }],
+    contentFallback: null,
+    autoChain: false,
+    routeSwitchTimeoutMs: 40,
+    routeSwitchUncertainGraceMs: 60_000, // 宽容期拉满：整个用例都在宽容期内
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m0" }));
+  // ① 第一次失败 → 切 b/m1 挂起 → 40ms 超时 → uncertain（selectModel 已调用 1 次）
+  const err1 = fireRequestError(hooks, { agent, turn: 1, provider: "a", failure: { code: "RATE_LIMIT", status: 429, message: "429" } });
+  await err1;
+  assert.equal(controller.selections.length, 1, "第一次失败发起过一次 selectModel");
+  // ② 宽容期内同会话再次失败：状态机拒绝 begin，调用方必须停手
+  await hooks.get("agent/request")[0]({ agent, turn: 2, step: 1 }, async () => ({ provider: "a", model: "m0" }));
+  await fireRequestError(hooks, { agent, turn: 2, provider: "a", failure: { code: "SERVER", status: 500, message: "500" } });
+  assert.equal(controller.selections.length, 1, "begin 被拒后 selectModel 不许再被调用（状态机拒绝 ≠ 实际照做）");
+  assert.equal(controller.selections[0].provider, "b", "第一次的选择保持原样");
+  assert.ok(logs.some((l) => /上次切换仍未决.*不再发起新切换/.test(l)), "停手有日志说明");
+  // ③ turn/end error：uncertain 不是 switched → 不代发「继续」（不变量 2）
+  makeEmitter(hooks, agent)("turn/end", { turn: 2, reason: { kind: "error", error: { code: "SERVER", status: 500, message: "500" } } });
+  await flush();
+  assert.equal(controller.prompts.length, 0, "uncertain 期间不自动续跑");
+});
+
+/* ---------------------------------------------------------------- 0.16.0：熔断快照持久化 */
+
+test("快照往返：熔断/限流/账户封锁/本机退避导出恢复一致，hits 保留 = 阶梯续爬", () => {
+  const store1 = createRouteHealthStore();
+  store1.recordBreaker("nvidia6", "m", "RATE_LIMIT", { code: "RATE_LIMIT", status: 429, message: "429" }, 5, { providerGroups: new Map() });
+  store1.recordBreaker("nvidia6", "m", "RATE_LIMIT", { code: "RATE_LIMIT", status: 429, message: "429" }, 5, { providerGroups: new Map() });
+  store1.recordBreaker("quotaKey", "m", "ACCOUNT_QUOTA", { code: "ACCOUNT_QUOTA", status: 402, message: "Insufficient Balance" }, 5, { providerGroups: new Map([["quotaKey", "g"], ["quotaSib", "g"]]) });
+  store1.extendLocalOutage();
+  const snap = store1.exportSnapshot();
+  assert.equal(snap.version, 1, "快照带版本号");
+  const bkRow = snap.breakers.find((r) => r.provider === "nvidia6");
+  assert.equal(bkRow.hits, 2, "阶梯 hits 进快照");
+  assert.ok(snap.rateLimited.some((r) => r.provider === "nvidia6"), "独立限流窗口进快照");
+  assert.ok(snap.accountBlocked.some((r) => r.provider === "quotaKey") && snap.accountBlocked.some((r) => r.provider === "quotaSib"), "账户组整组进快照");
+  assert.ok(snap.localOutage.until > Date.now(), "本机退避进快照");
+
+  const store2 = createRouteHealthStore();
+  const restored = store2.restoreSnapshot(snap);
+  assert.equal(restored.ok, true);
+  assert.equal(restored.restored.breakers, 3, "nvidia6/m + quotaKey/m + quotaSib/m（整组同模型）三条熔断");
+  assert.equal(store2.stateOf("nvidia6", "m").state, "rate_limited", "恢复后状态一致");
+  assert.equal(store2.breakerOf("nvidia6", "m").hits, 2, "hits 保留：阶梯续爬不重置");
+  assert.ok(store2.accountBlockedOf("quotaSib"), "同组兄弟封锁一并恢复");
+  assert.ok(store2.localOutageActive(), "本机退避恢复");
+  // 阶梯续爬实证：恢复后再失败一次，hits=3、冷却升档而不是重新从 hits=1 爬
+  store2.recordBreaker("nvidia6", "m", "RATE_LIMIT", { code: "RATE_LIMIT", status: 429, message: "429" }, 5, { providerGroups: new Map() });
+  assert.equal(store2.breakerOf("nvidia6", "m").hits, 3);
+});
+
+test("快照降级：过期条目丢弃、版本不认与坏形状一律按无快照处理且不抛错", () => {
+  const store = createRouteHealthStore();
+  // 过期过滤
+  const expired = {
+    version: 1,
+    breakers: [{ provider: "a", model: "m", kind: "rpm", code: "RATE_LIMIT", until: Date.now() - 1, hits: 3, at: "2026-01-01" }],
+    rateLimited: [{ provider: "a", model: "m", until: Date.now() - 1 }],
+    accountBlocked: [{ provider: "q", until: Date.now() - 1 }],
+    localOutage: { until: Date.now() - 1, hits: 4 }
+  };
+  const r1 = store.restoreSnapshot(expired);
+  assert.equal(r1.ok, true);
+  assert.equal(r1.restored.breakers, 0, "过期熔断不恢复");
+  assert.equal(r1.restored.rateLimited, 0);
+  assert.equal(r1.restored.accountBlocked, 0);
+  assert.equal(store.localOutageActive(), false, "过期的本机退避不恢复");
+  assert.equal(store.stateOf("a", "m").state, "unknown", "恢复后无残留状态");
+  // 版本不认 / 坏形状：不抛错、不写入
+  assert.equal(store.restoreSnapshot({ version: 99, breakers: [] }).ok, false);
+  assert.equal(store.restoreSnapshot(null).ok, false);
+  assert.equal(store.restoreSnapshot("garbage").ok, false);
+  assert.equal(store.restoreSnapshot([1, 2]).ok, false);
+  assert.equal(store.stateOf("a", "m").state, "unknown", "降级后状态仍干净");
+  // 版本比对：写路径只有状态变化才递增
+  const store2 = createRouteHealthStore();
+  const v0 = store2.snapshotVersion();
+  store2.recordSample("a", "m", { ok: true, ttftMs: 5 });
+  assert.ok(store2.snapshotVersion() > v0, "样本写入也是快照-worthy 变更");
+});
+
+test("熔断快照端到端：重启恢复（同 dataDir 二次 apply），阶梯续爬不重置", async () => {
+  const dir = tempDir();
+  const mk = (stream) => {
+    resetAgents();
+    const agent = fakeAgent("s1");
+    const { ctx, hooks, routes } = routeCtx({ services: { agents: { get: (id) => (id === "s1" ? agent : null) } } });
+    ctx.llm.stream = stream;
+    apply(ctx, {
+      dataDir: dir, // 同一数据目录 = 模拟宿主重启
+      chain: [{ provider: "nvidia5", model: "m" }],
+      contentFallback: null,
+      autoChain: false,
+      healthSnapshotIntervalMs: 20, // 心跳写盘节流缩到 20ms
+      latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+    });
+    return { agent, hooks, routes };
+  };
+  const run1 = mk(behaviorStream({ nvidia6: "ok", nvidia5: "ok" }));
+  await run1.hooks.get("agent/request")[0]({ agent: run1.agent, turn: 1, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(run1.hooks, { agent: run1.agent, turn: 1, provider: "nvidia6" });
+  await sleep(60); // 心跳（20ms）落盘
+  const snap = JSON.parse(readFileSync(join(dir, "health-snapshot.json"), "utf8"));
+  const snapRow = snap.breakers.find((r) => r.provider === "nvidia6");
+  assert.ok(snapRow, "快照文件落盘且含熔断行");
+  assert.ok(snapRow.until > Date.now(), "落盘的熔断未过期");
+
+  // 「重启」：第二次 apply 读同一 dataDir
+  const run2 = mk(behaviorStream({ nvidia6: "ok", nvidia5: "ok" }));
+  const statusOf2 = async () => {
+    const res = fakeRes();
+    await run2.routes.get("/dsh-model-failover/status")({ method: "GET" }, res);
+    return JSON.parse(res.body);
+  };
+  const bk = (await statusOf2()).breakers.find((b) => b.provider === "nvidia6");
+  assert.ok(bk, "重启后熔断仍在（不再撞上游阶梯的第一枪）");
+  assert.equal(bk.hits, 1);
+  // 阶梯续爬：恢复后再次 429 → hits=2、冷却升到 10 分钟档（而不是从 2 分钟重新爬）
+  await run2.hooks.get("agent/request")[0]({ agent: run2.agent, turn: 2, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(run2.hooks, { agent: run2.agent, turn: 2, provider: "nvidia6" });
+  const bk2 = (await statusOf2()).breakers.find((b) => b.provider === "nvidia6");
+  assert.equal(bk2.hits, 2, "恢复后的 hits 被继承并递增");
+  assert.ok(bk2.restMs > 9 * 60_000, `阶梯升到 10 分钟档（实际 ${Math.round(bk2.restMs / 60000)} 分钟）`);
+});
+
+test("熔断快照降级：损坏 JSON / 版本不认 → 不崩、按无快照启动、日志可见", async () => {
+  const dirBad = tempDir();
+  writeFileSync(join(dirBad, "health-snapshot.json"), "{ this is not json", "utf8");
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const bad = routeCtx({ services: { agents: { get: () => agent } } });
+  bad.ctx.llm.stream = behaviorStream({ a: "ok" });
+  apply(bad.ctx, { dataDir: dirBad, chain: [{ provider: "a", model: "m1" }], contentFallback: null, latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 } });
+  assert.ok(bad.logs.some((l) => /熔断快照读取失败/.test(l)), "损坏 JSON：日志说明按无快照启动（原件已备份）");
+
+  const dirV = tempDir();
+  writeFileSync(join(dirV, "health-snapshot.json"), JSON.stringify({ version: 99, breakers: [] }), "utf8");
+  resetAgents();
+  const agent2 = fakeAgent("s1");
+  const ver = routeCtx({ services: { agents: { get: () => agent2 } } });
+  ver.ctx.llm.stream = behaviorStream({ a: "ok" });
+  apply(ver.ctx, { dataDir: dirV, chain: [{ provider: "a", model: "m1" }], contentFallback: null, latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 } });
+  assert.ok(ver.logs.some((l) => /熔断快照未恢复.*version/.test(l)), "版本不认：日志说明按无快照启动，阶梯重新累计");
+});
+
+test("生命周期：dispose 后快照 interval 已清——新变更不再被写入（不累积空转定时器）", async () => {
+  const dir = tempDir();
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const fx = routeCtx({ services: { agents: { get: (id) => (id === "s1" ? agent : null) } } });
+  fx.ctx.llm.stream = behaviorStream({ nvidia6: "ok", nvidia5: "ok" });
+  apply(fx.ctx, {
+    dataDir: dir,
+    chain: [{ provider: "nvidia5", model: "m" }],
+    contentFallback: null,
+    autoChain: false,
+    healthSnapshotIntervalMs: 20, // 心跳 20ms：dispose 后若没清，60ms 内必然把新变更写出去
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await fx.hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(fx.hooks, { agent, turn: 1, provider: "nvidia6" }); // v1：hits=1
+  await sleep(60); // 心跳落盘 v1
+  const readHits = () => JSON.parse(readFileSync(join(dir, "health-snapshot.json"), "utf8")).breakers.find((r) => r.provider === "nvidia6").hits;
+  assert.equal(readHits(), 1, "dispose 前的基线：hits=1 已落盘");
+  // dispose 两次（第二次确认幂等：clear 已清的 timer、补写 no-op 都无害）
+  const disposer = fx.effects[1]; // effects[1] = rescue timers/快照收尾的 disposer（[0] 是剥图投影，routeCtx 下为 undefined）
+  disposer();
+  disposer();
+  /* 先排干写入链上 dispose 前残留的排队任务（interval 在落盘前可能触发多次，
+   * 慢 IO 会把这些 no-op 检查拖到后面执行）——排干后新变更的落盘归属才无歧义 */
+  await sleep(400);
+  assert.equal(readHits(), 1, "排干后基线不变：dispose 补写是无害 no-op");
+  // dispose 后再制造新变更（v2）：interval 若还活着（没清），20ms 心跳必然把它写出去
+  await fx.hooks.get("agent/request")[0]({ agent, turn: 2, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(fx.hooks, { agent, turn: 2, provider: "nvidia6" }); // v2：hits=2
+  await sleep(300); // ≥15×interval
+  assert.equal(readHits(), 1, "dispose 后新变更无人落盘（interval 已清，不再空转写入）");
+});
+
+test("生命周期：写入飞行中再次变更并卸载 → 最终快照是最后一版 hits", async () => {
+  const dir = tempDir();
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const fx = routeCtx({ services: { agents: { get: (id) => (id === "s1" ? agent : null) } } });
+  fx.ctx.llm.stream = behaviorStream({ nvidia6: "ok", nvidia5: "ok" });
+  apply(fx.ctx, {
+    dataDir: dir,
+    chain: [{ provider: "nvidia5", model: "m" }],
+    contentFallback: null,
+    autoChain: false,
+    healthSnapshotIntervalMs: 5000, // 心跳拉到 5s：本用例的一切落盘都只由 disposer 驱动
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await fx.hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(fx.hooks, { agent, turn: 1, provider: "nvidia6" }); // v1：hits=1
+  const disposer = fx.effects[1]; // effects[1] = rescue timers/快照收尾的 disposer（[0] 是剥图投影，routeCtx 下为 undefined）
+  const firstWrite = disposer(); // 启动第一次写入（飞行中）
+  await flush();
+  // 写入飞行中再次变更：v2 = hits=2
+  await fx.hooks.get("agent/request")[0]({ agent, turn: 2, step: 1 }, async () => ({ provider: "nvidia6", model: "m" }));
+  await fireRequestError(fx.hooks, { agent, turn: 2, provider: "nvidia6" });
+  const finalWrite = disposer(); // 卸载补写：等 #1 settle 后必须读到 v2 并写盘（而不是被 inFlight 短路）
+  await Promise.all([firstWrite.catch(() => {}), finalWrite.catch(() => {})]);
+  await sleep(30);
+  const snap = JSON.parse(readFileSync(join(dir, "health-snapshot.json"), "utf8"));
+  const row = snap.breakers.find((r) => r.provider === "nvidia6");
+  assert.ok(row, "最终快照存在");
+  assert.equal(row.hits, 2, "最终快照 hits = 最后一版（飞行中变更没有被 inFlight 短路丢掉）");
+});
+
+/* ---------------------------------------------------------------- 0.17.0：探测/目录优化 + 切换能力匹配 */
+
+test("目录请求去重：并发两次 providerModels 共享同一次飞行（listModels 只调一次）", async () => {
+  let listCalls = 0;
+  const selector = createCandidateSelector({
+    store: createRouteHealthStore(),
+    llm: {
+      listProviders: () => [{ id: "a" }],
+      listModels: async () => {
+        listCalls += 1;
+        await sleep(30);
+        return [{ id: "m1" }];
+      }
+    }
+  });
+  const [r1, r2] = await Promise.all([selector.providerModels("a"), selector.providerModels("a")]);
+  assert.equal(listCalls, 1, "并发共享同一次飞行（此前重复拉目录）");
+  assert.deepEqual(r1, r2, "两次拿到同一份目录");
+});
+
+test("救火不等探测：探测目标挂死也立刻切换（探测转后台补数据）", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const { ctx, hooks } = routeCtx({ services: { agents: { get: (id) => (id === "s1" ? agent : null) } } });
+  ctx.llm.stream = async function* (opts) {
+    if (opts.xFailoverProbe) await new Promise(() => {}); // 探测目标挂死（不接 signal 的最坏情形）
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "nvidia5", model: "m" }],
+    contentFallback: null,
+    autoChain: false,
+    latency: { enabled: false, timeoutMs: 100, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m" }));
+  const t0 = Date.now();
+  await fireRequestError(hooks, { agent, turn: 1, provider: "a", failure: { code: "RATE_LIMIT", status: 429, message: "429" } });
+  const elapsed = Date.now() - t0;
+  assert.equal(agent.selects.length, 1, "切换照常发生");
+  assert.ok(elapsed < 900, `不被探测拖住（实际 ${elapsed}ms；旧行为会同步等探测硬顶 ~1.6s）`);
+});
+
+test("能力匹配：候选不支持图片（resolveModelInfo）且会话有图 → 跳过它切下一个", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const session = fakeSession(2); // 两张未剥离的图
+  const capCalls = [];
+  const { ctx, hooks, logs } = fakeCtx({
+    providers: ["a", "b", "c"],
+    models: { a: ["m0"], b: ["m1"], c: ["m2"] },
+    services: {
+      agents: { get: (id) => (id === "s1" ? agent : null) },
+      sessions: { get: () => session }
+    }
+  });
+  ctx.llm.stream = behaviorStream({ b: "ok", c: "ok" });
+  ctx.llm.resolveModelInfo = async ({ provider }) => {
+    capCalls.push(provider);
+    return provider === "b" ? { supportsImages: false, contextWindow: 128000 } : { supportsImages: true, contextWindow: 128000 };
+  };
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "b", model: "m1" }, { provider: "c", model: "m2" }],
+    contentFallback: null,
+    autoChain: false,
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m0" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "a", failure: { code: "RATE_LIMIT", status: 429, message: "429" } });
+  assert.equal(agent.selects.length, 1);
+  assert.equal(agent.selects[0].provider, "c", "b 明确不支持图片被剔除，切到 c");
+  assert.ok(capCalls.includes("b"), "候选 b 查过能力");
+  assert.ok(logs.some((l) => /能力不匹配.*不支持图片输入/.test(l)), "剔除原因可见");
+});
+
+test("能力匹配：resolveModelInfo 挂死 → 超时放行，不阻塞切换", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1");
+  const session = fakeSession(2);
+  const { ctx, hooks } = fakeCtx({
+    providers: ["a", "b"],
+    models: { a: ["m0"], b: ["m1"] },
+    services: {
+      agents: { get: (id) => (id === "s1" ? agent : null) },
+      sessions: { get: () => session }
+    }
+  });
+  ctx.llm.stream = behaviorStream({ b: "ok" });
+  ctx.llm.resolveModelInfo = () => new Promise(() => {}); // 永久 pending
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "b", model: "m1" }],
+    contentFallback: null,
+    autoChain: false,
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m0" }));
+  const t0 = Date.now();
+  await fireRequestError(hooks, { agent, turn: 1, provider: "a", failure: { code: "RATE_LIMIT", status: 429, message: "429" } });
+  const elapsed = Date.now() - t0;
+  assert.equal(agent.selects.length, 1, "能力查询失败 = 放行（切错总比不切好，失败语义有 store 兜底）");
+  assert.ok(elapsed < 1500, `查询超时放行（实际 ${elapsed}ms）`);
+});
+
+test("能力匹配：无请求形状要求时门禁直通（resolveModelInfo 零调用）", async () => {
+  resetAgents();
+  const agent = fakeAgent("s1"); // session 无事件扫描通道，sessions 服务缺失 → 无图
+  let capCalls = 0;
+  const { ctx, hooks } = fakeCtx({
+    providers: ["a", "b"],
+    models: { a: ["m0"], b: ["m1"] },
+    services: { agents: { get: (id) => (id === "s1" ? agent : null) } }
+  });
+  ctx.llm.stream = behaviorStream({ b: "ok" });
+  ctx.llm.resolveModelInfo = async () => {
+    capCalls += 1;
+    return { supportsImages: false };
+  };
+  apply(ctx, {
+    dataDir: tempDir(),
+    chain: [{ provider: "b", model: "m1" }],
+    contentFallback: null,
+    autoChain: false,
+    latency: { enabled: false, timeoutMs: 3000, mode: "call", intervalMinutes: 0 },
+  });
+  await hooks.get("agent/request")[0]({ agent, turn: 1, step: 1 }, async () => ({ provider: "a", model: "m0" }));
+  await fireRequestError(hooks, { agent, turn: 1, provider: "a", failure: { code: "RATE_LIMIT", status: 429, message: "429" } });
+  assert.equal(agent.selects.length, 1);
+  assert.equal(capCalls, 0, "无图片/effort/maxTokens 要求：门禁直通，零能力查询");
 });

@@ -283,6 +283,9 @@ test("client.js：effective 的每个顶层键要么进 payload、要么明确�
     "cooldownMinutes", // 0.3.x 遗留，已无行为读取（只在 patch/旧覆盖层里兼容保留）
     "contentFallback", // 只能整键回落默认；UI 暂不提供编辑
     "providerGroups", // 0.12.0 额度组：高级配置，只走覆盖层/补丁（UI 暂不编辑）
+    "routeSwitchTimeoutMs", // 0.14.1 selectModel 确认等待（内部键，只走 patch/覆盖层；测试用它缩短超时）
+    "routeSwitchUncertainGraceMs", // 0.14.2 uncertain 宽容期（内部键，只走 patch/覆盖层）
+    "healthSnapshotIntervalMs", // 0.16.0 熔断快照写盘节流（内部键，只走 patch/覆盖层）
   ]);
   for (const key of Object.keys(effective)) {
     assert.ok(

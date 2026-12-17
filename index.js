@@ -67,54 +67,30 @@ import {
   fsyncSync,
   unlinkSync
 } from "node:fs";
+/* 0.15.0 模块拆分：分类器（纯函数零状态）。对外导出经 index.js re-export 保持不变，
+ * 测试与外部引用一字不动。 */
+import { FAILURE_COOLDOWN_MINUTES, classifyFailure, isAbortLike, isContentScreeningFailure } from "./failure-classifier.js";
+import { createRouteHealthStore } from "./route-health-store.js";
+import { createCandidateSelector } from "./candidate-selector.js";
+import { createRecoveryCoordinator } from "./recovery-coordinator.js";
+
+export { classifyFailure, isContentScreeningFailure } from "./failure-classifier.js";
+export { createRecoveryCoordinator } from "./recovery-coordinator.js";
 
 export const name = "dsh-model-failover";
 export const inject = ["llm", "webServer", "connection", "sessions", "sessionController", "agents"];
 
-const VERSION = "0.13.0"; /* 0.11.0：阶梯熔断（2min→10min→1h→1天，成功一次清零）+ 429 冷却中不代发「继续」+ 巡检把限流中的路由也当坏路线。0.10.0：请求节流——llm/stream 入口滑动窗口 RPM 限流（默认 40 次/60 秒），窗口满排队等滑出再发；0.9.1：429 限流感知 + 双切修复。0.9.0：延迟优先候选。0.8.0：延迟巡检自动切换。0.7.0：延迟探测。0.6.2：async 原子写 / 会话表 20 条 / 空 POST 不落盘 */
+const VERSION = "0.17.0"; /* 0.17.0：切换能力匹配 + 探测/目录优化——①能力门禁：pickCandidate 前经 llm.resolveModelInfo（可选，无则行为与 0.16.x 一致）检查候选对当前请求形状（图片/reasoningEffort/maxTokens/上下文/工具）的兼容性，字段宽松识别、缺失跳过、查询 500ms 超时 + 缓存（成功 10min/失败 1min）、明确不匹配才剔除（不进兜底赌名单），绝因信息不全而拒绝切换；②救火不等探测：request-error 的补数据探测转后台（照旧不触发巡检防双切），切换按已知健康数据/链顺序立即进行；③目录请求 in-flight 去重（并发共享同一次飞行）；④快照写盘失败告警修复（链尾吞错不再丢 warn）。0.16.x：coordinator 文件化 + 熔断快照 + 生命周期收尾。0.15.0：模块拆分。0.14.x：状态机 + 三不变量。0.13.x：审查收尾。 */
 
-/** 失败分类 → 冷却矩阵（0.12.0）。不同 kind 的可操作语义完全不同：
- *  - rpm：分钟窗口调用数超限，短冷却，切到别的 key 有活路；
- *  - tpm：token 预算超限，中冷却（大上下文会话常见）；
- *  - account：402/余额/quota 类账户级问题，长冷却，**整组 provider 一起标**；
- *  - concurrency：并发超限，中冷却；
- *  - server/timeout：端点不稳，短冷却；
- *  - auth：key 失效，长冷却并提示人工处理。 */
-const FAILURE_COOLDOWN_MINUTES = Object.freeze({
-  rpm: 2,
-  tpm: 10,
-  account: 30,
-  concurrency: 10,
-  server: 2,
-  timeout: 2,
-  auth: 60,
-  other: 2
-});
-
-/**
- * 把一次失败拆成可操作的 kind（不只看 429 字面量）。
- * @param {Record<string, unknown>} failure
- * @returns {{ kind: string, retryAfterMs: number }}
- */
-export function classifyFailure(failure) {
-  const status = Number(failure?.status);
-  const code = String(failure?.code ?? "").toUpperCase();
-  const msg = String(failure?.message ?? "");
-  const retryAfterMs = Number(failure?.providerRetryAfterMs) > 0 ? Number(failure.providerRetryAfterMs) : 0;
-  if (status === 402 || /ACCOUNT_QUOTA|INSUFFICIENT_BALANCE|BALANCE|余额/i.test(`${code} ${msg}`)) {
-    return { kind: "account", retryAfterMs };
-  }
-  const isRate = status === 429 || /RATE_LIMIT|TOO_MANY/i.test(code) || /too many requests|rate.?limit|429/i.test(msg);
-  if (isRate) {
-    if (/tpm|token/i.test(`${code} ${msg}`) && /per.?minute|tokens per|TPM/i.test(msg)) return { kind: "tpm", retryAfterMs };
-    if (/concurren|parallel|simultaneous/i.test(msg)) return { kind: "concurrency", retryAfterMs };
-    return { kind: "rpm", retryAfterMs };
-  }
-  if (status === 401 || status === 403 || /AUTH|CREDENTIAL|PERMISSION|FORBIDDEN/i.test(code)) return { kind: "auth", retryAfterMs };
-  if (status >= 500 || /SERVER|INTERNAL|BAD_GATEWAY|UNAVAILABLE/i.test(code)) return { kind: "server", retryAfterMs };
-  if (status === 408 || /TIMEOUT|ETIMEDOUT|ECONNRESET/i.test(`${code} ${msg}`)) return { kind: "timeout", retryAfterMs };
-  return { kind: "other", retryAfterMs };
+/* 失败分类（FAILURE_COOLDOWN_MINUTES / classifyFailure）已搬至 failure-classifier.js（0.15.0）。
+ * TTFT 口径：正文 chunk = 非 finish、非 usage 这类纯元数据。探测与被动样本共用
+ * 这一个判定，否则「usage 先到」的流两边会量出不一样的首响应时间（0.13.3 复核）。 */
+function isMetaChunk(chunk) {
+  return chunk?.type === "finish" || chunk?.type === "usage";
 }
+
+
+/* isAbortLike 已搬至 failure-classifier.js（0.15.0） */
 
 /** 永不切换的失败码：这些失败换模型救不了，或者不该由我们替用户做主。 */
 const DEFAULT_IGNORE_CODES = Object.freeze([
@@ -124,14 +100,13 @@ const DEFAULT_IGNORE_CODES = Object.freeze([
   "IMAGE_OFFLOAD_REQUIRED" /* 需要图片卸载，不是 provider 的错 */
 ]);
 
-const MODEL_CACHE_OK_MS = 10 * 60_000;
-const MODEL_CACHE_FAIL_MS = 60_000;
+/* MODEL_CACHE_* 已搬至 candidate-selector.js（0.15.0） */
+
 /** 覆盖层重读间隔：设置页改完最多等这么久生效 */
 const CFG_REFRESH_MS = 2_000;
 /** 最多记着的 agent 状态条数（内存防涨） */
 const AGENT_CAP = 120;
-/** providerRetryAfterMs 扩延熔断的封顶（防一个离谱值把候选钉死几小时） */
-const BREAKER_EXTEND_CAP_MS = 30 * 60_000;
+/* BREAKER_EXTEND_CAP_MS / 阶梯矩阵已随熔断语义搬至 route-health-store.js（0.15.0） */
 
 function asArray(v) {
   return Array.isArray(v) ? v : [];
@@ -146,24 +121,7 @@ function asCount(v, dflt) {
 function routeKey(r) {
   return `${r.provider}/${r.model ?? ""}`;
 }
-/**
- * 内容审查类失败（422 / content safety screening）：这类失败是"这段内容在
- * 这个端点上不让过"，换同批免费中转多半还是不让过，链里一个个试纯属浪费
- * 回合。识别出来后直接走 contentFallback（默认官方 deepseek-account）。
- * @param {Record<string, unknown>} failure
- * @returns {boolean}
- */
-export function isContentScreeningFailure(failure) {
-  const msg = String(failure?.message ?? "");
-  const code = String(failure?.code ?? "");
-  if (code === "PI_AI_ERROR" && /content.?safety|screening/i.test(msg)) return true;
-  /* 2026-12-09 放宽：HTTP 422 在语义上就是「请求内容不被接受」，NIM 各家换了文案
-   * （中文/纯 JSON/带 request id）时不能因为措辞变了就放弃救援。status 由 pi-ai 的
-   * 失败对象带出来，比猜文案可靠。 */
-  if (Number(failure?.status) === 422) return true;
-  if (/\b(?:status(?:Code)?|HTTP)\D{0,4}422\b/i.test(msg)) return true;
-  return /^\s*422\b/.test(msg) || /\b422\b[\s\S]{0,20}(?:rejected|safety|screening)/i.test(msg);
-}
+/* isContentScreeningFailure 已搬至 failure-classifier.js（0.15.0） */
 function routeLabel(r) {
   return r?.model ? `${r.provider}/${r.model}` : `${r?.provider ?? "?"}/?`;
 }
@@ -282,6 +240,48 @@ function tryOffloadImagesForAgent(ctx, agent, imageOffload, sessionId) {
   if (!session) return 0;
   return offloadOldestImagesToLimit(session, imageOffload.maxImages, imageOffload.maxBytes);
 }
+
+/**
+ * 0.17.0：会话里是否还有未剥离的 retained 图片（能力匹配用——只读扫描，不动账本）。
+ * 与 offloadOldestImagesToLimit 同一套事件遍历（surface 优先、快照兜底）。
+ * @param {Record<string, unknown>} agent - 宿主 agent（agent.session 可能就是 live Session）
+ * @param {string} sessionId
+ * @returns {boolean}
+ */
+function sessionHasLiveImages(ctx, agent, sessionId) {
+  let session = null;
+  if (agent?.session && (typeof agent.session.append === "function" || typeof agent.session.snapshotEvents === "function")) {
+    session = agent.session;
+  } else {
+    const sessions = ctx?.get?.("sessions") ?? null;
+    session = sessions && typeof sessions.get === "function" && sessionId ? sessions.get(sessionId) : null;
+  }
+  if (!session) return false;
+  const surfaceSeqs = session.surface?.nodes;
+  let events;
+  if (Array.isArray(surfaceSeqs) || (surfaceSeqs && typeof surfaceSeqs[Symbol.iterator] === "function")) {
+    events = [...surfaceSeqs].map((seq) => (typeof session.eventAt === "function" ? session.eventAt(seq) : null)).filter(Boolean);
+  } else if (typeof session.snapshotEvents === "function") {
+    events = session.snapshotEvents();
+  } else {
+    return false;
+  }
+  if (!Array.isArray(events)) return false;
+  for (const event of events) {
+    if (!event || (event.type !== "user/message" && event.type !== "tool/result")) continue;
+    let message;
+    try {
+      message = typeof session.deriveEventMessage === "function" ? session.deriveEventMessage(event) : event.data?.message ?? event.data;
+    } catch {
+      message = event.data?.message ?? event.data;
+    }
+    if (!message || !Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (block && block.type === "image" && block.offloaded !== true) return true;
+    }
+  }
+  return false;
+}
 /**
  * 把 config 收拾成内部形状（不引 schemastery，零依赖）。
  * @param {Record<string, unknown>} raw
@@ -317,6 +317,14 @@ export function resolveConfig(raw = {}) {
     maxSwitches: asCount(raw.maxSwitches, 8),
     cooldownMinutes: asCount(raw.cooldownMinutes, 10),
     breakerMinutes: asCount(raw.breakerMinutes, 5),
+    /* selectModel 的确认等待（内部键，设置页不发）：超时后状态机标 uncertain
+     * 而非 failed——宿主可能仍在写入。测试用它把 2500ms 缩到毫秒级。 */
+    routeSwitchTimeoutMs: Math.max(1, asCount(raw.routeSwitchTimeoutMs, 2500)),
+    /* uncertain 宽容期（内部键）：宿主晚于这个窗口才确认的，视为挂死，允许新操作接手 */
+    routeSwitchUncertainGraceMs: Math.max(1, asCount(raw.routeSwitchUncertainGraceMs, 30_000)),
+    /* 熔断快照写盘节流（内部键）：按 snapshotVersion 比对，有变化才写。下限 1ms——
+     * 节流的保护是版本比对不是间隔，测试可把它缩到毫秒级。 */
+    healthSnapshotIntervalMs: Math.max(1, asCount(raw.healthSnapshotIntervalMs, 10_000)),
     contentFallback: raw.contentFallback === null ? null : (asRoute(raw.contentFallback) ?? { ...DEFAULT_CONTENT_FALLBACK }),
     /* 2026-11-29：内容筛救援的图片剥离。NVIDIA NIM 的 422 content safety screening
      * 对「上下文图片负载」敏感（实测 5 张小图 200、14 张 422，纯文本 2MB 200）；
@@ -386,11 +394,19 @@ export function resolveConfig(raw = {}) {
     chain,
     /* 0.12.0：额度作用域分组——组内 provider 共享限流窗口/冷却/阶梯（同账户多 key
      * 或同一网关的多个路由）。默认空 = 每个 provider 自己是独立组（对应「每 key
-     * 独立账户」）。写法：providerGroups: [["nvidia","nvida"],["nvidia3"]] */
+     * 独立账户」）。写法：providerGroups: [["nvidia","nvida"],["nvidia3"]]
+     * 0.13.2：同时接受 configToJson 的往返形状 [{provider, group}]——此前只认数组套
+     * 数组，设置页/覆盖层里存的是对象形状，重读时整组静默丢失。 */
     providerGroups: (() => {
       const groupOf = new Map();
-      asArray(raw.providerGroups).filter(Array.isArray).forEach((arr, i) => {
-        for (const p of arr) if (typeof p === "string" && p) groupOf.set(p, `g${i}`);
+      asArray(raw.providerGroups).forEach((entry, i) => {
+        if (Array.isArray(entry)) {
+          for (const p of entry) if (typeof p === "string" && p) groupOf.set(p, `g${i}`);
+        } else if (entry && typeof entry === "object") {
+          const p = typeof entry.provider === "string" ? entry.provider : "";
+          const g = typeof entry.group === "string" && entry.group ? entry.group : "";
+          if (p && g) groupOf.set(p, g);
+        }
       });
       return groupOf;
     })(),
@@ -412,6 +428,9 @@ export function configToJson(cfg) {
     maxSwitches: cfg.maxSwitches,
     cooldownMinutes: cfg.cooldownMinutes,
     breakerMinutes: cfg.breakerMinutes,
+    routeSwitchTimeoutMs: cfg.routeSwitchTimeoutMs,
+    routeSwitchUncertainGraceMs: cfg.routeSwitchUncertainGraceMs,
+    healthSnapshotIntervalMs: cfg.healthSnapshotIntervalMs,
     contentFallback: cfg.contentFallback ? { ...cfg.contentFallback } : null,
     imageOffload: { ...cfg.imageOffload },
     contentRescue: { ...cfg.contentRescue },
@@ -761,15 +780,37 @@ export function applyConfigPatch(overrides, patch) {
       out[key] = { enabled, scope, rpm, windowMs, maxWaitMs };
     } else if (key === "providerGroups") {
       if (!Array.isArray(value)) {
-        bump(key, "要 [ [\"a\",\"b\"], [\"c\"] ] 这种分组列表");
+        bump(key, "要 [ [\"a\",\"b\"], [\"c\"] ] 或 [ {provider, group} ] 这种分组列表");
         continue;
       }
-      const groups = value.filter(Array.isArray).map((arr) => arr.filter((p) => typeof p === "string" && p));
-      if (value.filter(Array.isArray).length !== value.length) {
-        bump(key, "每一项都必须是 provider 名数组");
+      /* 0.13.2：同时接受两种形状——补丁写法 [ ["a","b"] ] 与设置页/覆盖层往返的
+       * [ {provider:"a", group:"g0"} ]，存出去的配置重读回来不再整组丢失。 */
+      const groups = [];
+      let malformed = false;
+      for (const entry of value) {
+        if (Array.isArray(entry)) {
+          const ps = entry.filter((p) => typeof p === "string" && p);
+          if (ps.length !== entry.length) {
+            malformed = true;
+            break;
+          }
+          if (ps.length > 0) groups.push(ps);
+        } else if (entry && typeof entry === "object") {
+          if (typeof entry.provider !== "string" || !entry.provider || typeof entry.group !== "string" || !entry.group) {
+            malformed = true;
+            break;
+          }
+          groups.push({ provider: entry.provider, group: entry.group });
+        } else {
+          malformed = true;
+          break;
+        }
+      }
+      if (malformed) {
+        bump(key, "每一项都必须是 provider 名数组或 {provider, group}");
         continue;
       }
-      out[key] = groups.filter((arr) => arr.length > 0);
+      out[key] = groups;
     } else if (key === "chain") {
       if (!Array.isArray(value)) {
         bump(key, "要列表");
@@ -899,138 +940,63 @@ export function apply(ctx, rawConfig = {}) {
   /** agentId -> { turn, baseRoute, currentRoute, override, tried, switches } */
   const agents = new Map();
   /** provider -> { at, ok, ids } 模型目录缓存 */
-  const modelCache = new Map();
   /** 最近切换记录（新的在前，最多 30 条） */
   const recent = [];
   let switchesTotal = 0;
-  /** `${provider}\u0000${model}` -> { until, code, at } 跨回合熔断：歇着的候选不进轮 */
-  const breakers = new Map();
-  const pairKey = (provider, model) => `${provider}\u0000${model}`;
-  /** 最近真实请求撞过限流（429/RATE_LIMIT/QUOTA）的端点 -> until(ms)。与熔断分开记：
-   *  延迟探测是 1 token 的小请求，永远撞不到真实请求的配额墙——探测再绿的端点，
-   *  只要刚被 429 过就不该再被延迟排序推上来（0.9.1 实测教训：nvidia6 探测 409ms
-   *  健康、真实请求连续 429，插件按延迟优先把它切成了首选）。 */
-  const rateLimitedUntil = new Map();
-  /** 0.12.0 被动样本：每个端点最近 20 次真实请求的 TTFT（毫秒）。探测是 20 tokens 的
-   *  小请求，真实 TTFT 才是用户体感的延迟——调度排序优先用它，探测数据兜底。 */
-  const routeSamples = new Map(); // key -> { ttft: number[], ok, fail, fails, lastAt }
-  const SAMPLE_WINDOW = 20;
+  /** 0.15.0：路由健康状态（熔断/限流/账户封锁/被动样本/本机退避）统一搬至
+   *  route-health-store.js——index 只通过 health.* 访问，不再直摸 Map。 */
+  const health = createRouteHealthStore({
+    log: (msg) => log(msg),
+    warn: (msg) => warn(msg)
+  });
 
-  function sampleOf(provider, model) {
-    const key = pairKey(provider, model);
-    let s = routeSamples.get(key);
-    if (!s) {
-      s = { ttft: [], ok: 0, fail: 0, fails: 0, lastAt: 0 };
-      routeSamples.set(key, s);
-      if (routeSamples.size > 400) {
-        const oldest = routeSamples.keys().next().value;
-        if (oldest !== undefined) routeSamples.delete(oldest);
-      }
+  /* ---------------- 0.16.0 熔断快照持久化（带版本、损坏降级、写盘节流） ----------------
+   * 宿主重启不该把阶梯熔断清零——否则立刻重新撞上游的阶梯惩罚。快照只存未过期的
+   * 熔断/限流/账户封锁与本机退避；TTFT、日志与短期 UI 状态继续只留内存（重启后样本
+   * 从零积累是安全方向，救援计数也从零开始——宁可少救，不可撞墙）。写盘按
+   * snapshotVersion 比对节流（心跳 10s + 卸载收尾），绝不在流 chunk 上同步写。 */
+  const healthSnapshotFile = join(dataDir, "health-snapshot.json");
+  {
+    let restored = null;
+    try {
+      restored = health.restoreSnapshot(readJsonSafe(healthSnapshotFile, null));
+    } catch (err) {
+      warn(`熔断快照读取失败（${err?.message ?? err}），按无快照启动（原件已备份）`);
     }
-    return s;
-  }
-
-  function recordSample(provider, model, { ok, ttftMs }) {
-    if (!provider || !model) return;
-    const s = sampleOf(provider, model);
-    if (ok) {
-      s.ok += 1;
-      s.fails = 0;
-      if (Number.isFinite(ttftMs) && ttftMs >= 0) {
-        s.ttft.push(ttftMs);
-        if (s.ttft.length > SAMPLE_WINDOW) s.ttft.shift();
-      }
-    } else {
-      s.fail += 1;
-      s.fails += 1;
+    if (restored?.ok) {
+      log(
+        `熔断快照已恢复：熔断 ${restored.restored.breakers} 条、限流 ${restored.restored.rateLimited} 条、` +
+          `账户封锁 ${restored.restored.accountBlocked} 条（已过滤过期条目，阶梯续爬）`
+      );
+    } else if (restored && !restored.ok && restored.why !== "bad-shape") {
+      warn(`熔断快照未恢复（${restored.why}）——按无快照启动，阶梯重新累计`);
     }
-    s.lastAt = Date.now();
   }
 
-  function medianOf(arr) {
-    if (!arr.length) return null;
-    const x = [...arr].sort((a, b) => a - b);
-    const m = Math.floor(x.length / 2);
-    return x.length % 2 ? x[m] : Math.round((x[m - 1] + x[m]) / 2);
+  let lastSavedSnapshotVersion = -1;
+  /** 0.16.1：写入串行链——写入飞行中再次变更时**排队**补写（而不是被 inFlight 短路
+   *  丢掉）。卸载补写靠它：先等飞行写入 settle，链尾那次自然读到最新版本。 */
+  let snapshotPersistChain = Promise.resolve();
+  function persistHealthSnapshot() {
+    const run = snapshotPersistChain.then(async () => {
+      const version = health.snapshotVersion();
+      if (version === lastSavedSnapshotVersion) return;
+      await atomicWriteJson(healthSnapshotFile, health.exportSnapshot());
+      lastSavedSnapshotVersion = version;
+    });
+    /* 链不能断：写盘失败告警后吞掉，让后续补写照常排队（下一周期重试） */
+    snapshotPersistChain = run.catch((err) => {
+      warn(`熔断快照写盘失败（${err?.message ?? err}），下个周期重试`);
+    });
+    return run;
   }
+  /* 快照写盘心跳建在 getCfg/覆盖层声明之后（见 dispose 区），这里只留读写函数。 */
 
-  /** 0.12.0 统一状态视图（实时计算，不改存储）：调度与设置页共用一套状态词。
-   *  open：熔断未到期；rate_limited：429 窗口内；half_open：熔断过期、等一次成功确认；
-   *  degraded：连续失败 ≥2 但还有成功样本；healthy：有样本且未见异常；unknown：零样本。 */
-  function stateOf(provider, model) {
-    const key = pairKey(provider, model);
-    const now = Date.now();
-    const bk = breakers.get(key);
-    const rl = rateLimitedUntil.get(key);
-    if (bk && now < bk.until) {
-      return { state: rl && now < rl ? "rate_limited" : "open", until: bk.until, hits: bk.hits ?? 0, kind: bk.kind ?? null };
-    }
-    if (rl && now < rl) return { state: "rate_limited", until: rl, hits: bk?.hits ?? 0, kind: bk?.kind ?? "rpm" };
-    if (bk && (bk.hits ?? 0) > 0) return { state: "half_open", until: 0, hits: bk.hits, kind: bk.kind ?? null };
-    const s = routeSamples.get(key);
-    if (s && s.fails >= 2) return { state: "degraded", until: 0, hits: 0, kind: null };
-    if (s && (s.ok > 0 || s.fail > 0)) return { state: "healthy", until: 0, hits: 0, kind: null };
-    return { state: "unknown", until: 0, hits: 0, kind: null };
-  }
-
-  /* NVIDIA 免费层的惩罚是阶梯式的：分钟窗口内的 429 约 90s 恢复，但连续命中会在
-   * 滚动 24 小时窗口上累计升级（2min → 10min → 1h → 1 天），一次成功请求才清零。
-   * 固定 5 分钟熔断等于每 5 分钟回去撞一次、把上游阶梯越撞越高——这里跟它对齐：
-   * 同一端点连续失败递增冷却（以 breakerMinutes 为下限），成功一次清零。 */
-  const BREAKER_LADDER_MINUTES = Object.freeze([2, 10, 60, 1440]);
-
-  /** provider → 额度组键：配了 providerGroups 用组名，否则每个 provider 自成一組。 */
+  /** provider → 额度组键：配了 providerGroups 用组名，否则每个 provider 自成一組。
+   *  （请求节流的窗口口径；组内成员枚举在 store 的 recordBreaker 里。） */
   function groupKeyOf(provider, cfg) {
     if (!cfg?.providerGroups || cfg.providerGroups.size === 0) return `p:${provider}`;
     return cfg.providerGroups.get(provider) ?? `p:${provider}`;
-  }
-  /** 组内全部 provider（account 级失败要整组标记）。 */
-  function groupMembersOf(provider, cfg) {
-    if (!cfg?.providerGroups || cfg.providerGroups.size === 0) return [provider];
-    const g = cfg.providerGroups.get(provider);
-    if (!g) return [provider];
-    return [...cfg.providerGroups].filter(([, gg]) => gg === g).map(([p]) => p);
-  }
-
-  /** 记一笔熔断：失败先分类（0.12.0），冷却 = max(breakerMinutes, kind 基线, 阶梯)；
-   *  account 级失败整组标记（同账户的兄弟 provider 一起歇）；provider 带 retryAfter 就按它扩延。 */
-  function recordBreaker(provider, model, code, failure, breakerMinutes, cfg) {
-    if (!provider || !model) return;
-    const now = Date.now();
-    const wait = Number(failure?.providerRetryAfterMs ?? 0);
-    const extend = Number.isFinite(wait) && wait > 0 ? Math.min(wait, BREAKER_EXTEND_CAP_MS) : 0;
-    const { kind } = classifyFailure({ code, status: failure?.status, message: failure?.message });
-    const kindBaseMs = (FAILURE_COOLDOWN_MINUTES[kind] ?? 2) * 60_000;
-    const targets = kind === "account" ? groupMembersOf(provider, cfg) : [provider];
-    for (const p of targets) {
-      const key = pairKey(p, model);
-      const prev = breakers.get(key);
-      const hits = (prev?.hits ?? 0) + 1;
-      const ladder = BREAKER_LADDER_MINUTES[Math.min(hits - 1, BREAKER_LADDER_MINUTES.length - 1)];
-      const floorMs = breakerMinutes > 0 ? breakerMinutes * 60_000 : 0;
-      const until = Math.max(now + floorMs, now + kindBaseMs, now + ladder * 60_000, now + extend);
-      breakers.set(key, {
-        at: new Date().toISOString(),
-        code: String(code ?? ""),
-        kind,
-        until,
-        hits
-      });
-      if (breakers.size > 400) {
-        const oldest = breakers.keys().next().value;
-        if (oldest !== undefined) breakers.delete(oldest);
-      }
-      /* 限流单独记一笔（窗口至少 5 分钟）：熔断只管「别赌这个端点」，限流还要管
-       * 「延迟探测结果不可信」——两个语义不能混。分类后限流类一并覆盖。 */
-      if (kind === "rpm" || kind === "tpm" || kind === "account" || kind === "concurrency" ||
-          /RATE_LIMIT|QUOTA|TOO_MANY|429/i.test(String(code ?? ""))) {
-        rateLimitedUntil.set(key, Math.max(until, now + 5 * 60_000));
-        if (rateLimitedUntil.size > 400) {
-          const oldest = rateLimitedUntil.keys().next().value;
-          if (oldest !== undefined) rateLimitedUntil.delete(oldest);
-        }
-      }
-    }
   }
 
   /* 覆盖层读取：解析失败不再让插件崩、也不静默丢用户设置——记下错误、沿用上一次
@@ -1084,144 +1050,17 @@ export function apply(ctx, rawConfig = {}) {
     return st;
   }
 
-  function knownProviders() {
-    try {
-      const list = ctx.llm.listProviders();
-      return (Array.isArray(list) ? list : [])
-        .map((p) => p?.id ?? p?.provider ?? p?.name)
-        .filter((id) => typeof id === "string" && id);
-    } catch {
-      return [];
-    }
-  }
-
-  async function providerModels(provider) {
-    const now = Date.now();
-    const hit = modelCache.get(provider);
-    if (hit && now - hit.at < (hit.ok ? MODEL_CACHE_OK_MS : MODEL_CACHE_FAIL_MS)) return hit;
-    let out = { at: now, ok: false, ids: [] };
-    try {
-      /* 3 秒超时（2026-12-05 审查建议）：一个挂死的 provider 目录请求会把
-       * request-error 救援瀑布和 /models 设置页一起拖住——宁可当它没模型。 */
-      let timer;
-      const models = await Promise.race([
-        ctx.llm.listModels(provider),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error("listModels 超时")), 3000);
-        }),
-      ]).finally(() => clearTimeout(timer));
-      out = {
-        at: now,
-        ok: true,
-        ids: (Array.isArray(models) ? models : []).map((m) => m?.id).filter((id) => typeof id === "string")
-      };
-    } catch {
-      /* 目录拿不到就当这个 provider 不参与 autoChain */
-    }
-    modelCache.set(provider, out);
-    return out;
-  }
-
-  /**
-   * 挑下一个候选：链优先，autoChain 兜底。跳过本回合已试败的（tried）、
-   * 整组排除的、当前这条；熔断没到期的也跳过——但全都歇着时挑第一个歇着的
-   * 赌一把（留端点恢复机会），总好过直接放弃。
-   */
-  async function pickCandidate(st, from, cfg, opts = {}) {
-    const sameModelOnly = opts.sameModelOnly === true; // 内容筛救援用：只挑「同一个模型换 provider」——换 key 后剥了图的请求有活路，换模型就不教而诛
-    const now = Date.now();
-    /** 熔断/限流中的候选：全都歇着时从这里挑「最早解除」的赌一把（0.9.1：原来只挑
-     *  第一个进熔断的 = 永远赌链首，链首在 429 风暴里是最先被烧穿的那个）。 */
-    const breakerFallbacks = [];
-    const eligible = (cand, why) => {
-      if (st.tried.has(routeKey(cand))) return false;
-      if (cfg.excludeProviders.has(cand.provider)) return false;
-      const bk = breakers.get(pairKey(cand.provider, cand.model));
-      if (bk && now < bk.until) {
-        breakerFallbacks.push({ ...cand, why, breakerUntil: bk.until, breakerCode: bk.code });
-        return false;
-      }
-      const rl = rateLimitedUntil.get(pairKey(cand.provider, cand.model));
-      if (rl && now < rl) {
-        breakerFallbacks.push({ ...cand, why, breakerUntil: rl, breakerCode: "RATE_LIMIT" });
-        return false;
-      }
-      return true;
-    };
-    /* 有近期探测数据时，失败切换优先选择实测健康且 TTFB 最低的路线；
-     * 没测过/数据过期时保留用户手动配置的链顺序。失败探测结果排在未知项后，
-     * 但不永久封杀（真实请求仍可验证恢复）。 */
-    const freshnessMs = 30 * 60_000;
-    const latencyRank = (cand) => {
-      const cellKey = `${cand.provider}\u0000${cand.model ?? ""}`;
-      /* 最近真实请求撞过 429 的端点：探测再绿也不可信——探测是 1 token 的小请求，
-       * 撞不到真实请求的配额墙。排到 rank 2，与探测失败同等对待。 */
-      const rl = rateLimitedUntil.get(cellKey);
-      if (rl && Date.now() < rl) return { rank: 2, ms: Number.MAX_SAFE_INTEGER };
-      /* 0.12.0：真实请求的 TTFT 中位数优先（样本 ≥3），探测数据兜底——体感延迟
-       * 以真实调用为准，探测只补「没跑过的新端点」。 */
-      const sample = routeSamples.get(cellKey);
-      const passive = sample && sample.ttft.length >= 3 ? medianOf(sample.ttft) : null;
-      if (passive !== null) return { rank: 0, ms: passive };
-      const row = latencyRows?.get(cellKey);
-      if (!row || !row.at || Date.now() - Date.parse(row.at) > freshnessMs) return { rank: 1, ms: Number.MAX_SAFE_INTEGER };
-      if (row.ok === true && Number.isFinite(row.ms)) return { rank: 0, ms: row.ms };
-      return { rank: 2, ms: Number.MAX_SAFE_INTEGER };
-    };
-    const chainCandidates = [];
-    for (let i = 0; i < cfg.chain.length; i += 1) {
-      const cand = cfg.chain[i];
-      if (cand.provider === from.provider && cand.model === from.model) continue;
-      if (sameModelOnly && cand.model !== from.model) continue;
-      if (!eligible(cand, "chain")) continue;
-      const latency = latencyRank(cand);
-      chainCandidates.push({ ...cand, why: "chain", _latencyRank: latency.rank, _latencyMs: latency.ms, _order: i });
-    }
-    chainCandidates.sort((a, b) => a._latencyRank - b._latencyRank || a._latencyMs - b._latencyMs || a._order - b._order);
-    if (chainCandidates.length) {
-      const { _latencyRank, _latencyMs, _order, ...chosen } = chainCandidates[0];
-      return chosen;
-    }
-    if (cfg.autoChain) {
-      /* 目录并行拉取（2026-12-05 审查建议）：逐 provider 串行 await 会让一个慢端点
-       * 拖住整个救援瀑布——先并行把所有目录要回来再按序挑。 */
-      const providers = knownProviders().filter((p) => p !== from.provider && !cfg.excludeProviders.has(p));
-      const modelLists = await Promise.all(providers.map((p) => providerModels(p)));
-      const sameModelCandidates = [];
-      for (let i = 0; i < providers.length; i++) {
-        const { ok, ids } = modelLists[i];
-        if (!ok || !from.model || !ids.includes(from.model)) continue;
-        const cand = { provider: providers[i], model: from.model };
-        if (!eligible(cand, "same-model")) continue;
-        const latency = latencyRank(cand);
-        sameModelCandidates.push({ ...cand, why: "same-model", _latencyRank: latency.rank, _latencyMs: latency.ms, _order: i });
-      }
-      sameModelCandidates.sort((a, b) => a._latencyRank - b._latencyRank || a._latencyMs - b._latencyMs || a._order - b._order);
-      if (sameModelCandidates.length) {
-        const { _latencyRank, _latencyMs, _order, ...chosen } = sameModelCandidates[0];
-        return chosen;
-      }
-    }
-    if (breakerFallbacks.length) {
-      /* 内容筛救援不赌熔断中的源：连续 422 的回合再撞一个刚打过的端点只会体验更差，
-       * 直接交给 contentFallback 终点兜底（普通失败仍赌——端点可能自己好了）。 */
-      if (sameModelOnly) return undefined;
-      /* 全都歇着时：链里的候选优先（尊重用户勾选的备选），链内再挑「最早解除」的——
-       * 429 风暴里链首往往是最早被烧穿的那个，再赌它等于原地打转；autoChain 找到的
-       * 同模型源只在链里一个都没有时才垫底。 */
-      const pick = breakerFallbacks.sort((a, b) => {
-        const ca = a.why === "chain" ? 0 : 1;
-        const cb = b.why === "chain" ? 0 : 1;
-        return ca - cb || a.breakerUntil - b.breakerUntil;
-      })[0];
-      log(
-        `${routeLabel(pick)} 还在熔断/限流里（${pick.breakerCode}，歇到 ` +
-          `${new Date(pick.breakerUntil).toLocaleTimeString()}），但没有活着的备选，赌一把照试`
-      );
-      return pick;
-    }
-    return undefined;
-  }
+  /* 0.15.0：候选选择（knownProviders/providerModels/eligibleRoute/pickCandidate）
+   * 已搬至 candidate-selector.js——index 通过 selector.* 调用；latencyRows 由探测
+   * 模块写入、selector 只读（声明提前到 health 旁以建立引用）。 */
+  const latencyRows = new Map(); // `${provider}\u0000${model ?? ""}` -> { provider, model, mode, ok, ms, error, at }
+  const selector = createCandidateSelector({
+    store: health,
+    llm: ctx.llm,
+    latencyRows,
+    log: (msg) => log(msg),
+    warn: (msg) => warn(msg)
+  });
 
   /* v0.3.1：这个监听只记账，绝不改写提案。新版 agent-loop 要求 waterfall 的
    * 结果与 step 准备时固定的 selection 完全一致，改写一格就拒收整个回合。
@@ -1249,12 +1088,23 @@ export function apply(ctx, rawConfig = {}) {
       if (st.baseRoute && routeKey(resolved) !== routeKey(st.baseRoute)) {
         /* 用户手动换了模型：放弃已选的备选，从新路由重新出发 */
         const o2 = st.override;
+        const sid0 = payload.agent?.session?.id ?? payload.agent?.id;
+        /* 0.14.1：路由变化 = 观察到新的**权威路由**（无论来源——手动选择、uncertain
+         * 操作落地、宿主自己换），权威路由与「作废操作」分开处理：终态/无操作也要更新，
+         * 补偿目标才追得上最后一次手动选择。 */
+        if (!o2 || routeKey(o2) !== routeKey(route)) {
+          recovery.observeManualRoute(sid0, route);
+          recovery.cancel(sid0, o2 ? "manual-route-change" : "host-route-change", route);
+          afterRouteSettle(sid0);
+        }
         if (o2 && routeKey(o2) !== routeKey(route)) {
           log(`上游把路由换成 ${routeLabel(route)}，放弃已选备选 ${routeLabel(o2)}`);
           st.override = undefined;
           st.tried = new Set();
           st.switches = 0;
         }
+        /* 0.14.0 注：插件切换落地（override === route）的正常重发不在这里——
+         * 那种路由变化不该作废自己的状态机记录（0.14.0 曾误伤，0.14.1 修）。 */
       }
       st.baseRoute = route;
       st.currentRoute = route;
@@ -1280,11 +1130,43 @@ export function apply(ctx, rawConfig = {}) {
       const code = String(failure?.code ?? "");
       if (cfg.ignoreCodes.has(code)) return downstream;
       const st = stateFor(agent?.id ?? "?", payload.turn ?? 0);
+      const failKind = classifyFailure(failure).kind;
+      if (failKind === "local") {
+        /* 本机出口故障（死代理/DNS/共享网络）：切到哪个 provider 都撞同一个墙。
+         * 不记端点熔断（好端点不该被本机问题拉黑）、不切路由；全局退避指数加长，
+         * 任一路由真实成功即复位。用户重发即试（代理恢复后自然通过）。 */
+        const outage = health.extendLocalOutage();
+        warn(
+          `本机出口故障（${code || "TRANSPORT"}：${String(failure?.message ?? "").slice(0, 120)}）——` +
+            `不记端点熔断、不切路由（切了也是撞同一个墙）；全局退避到 ` +
+            `${new Date(outage.until).toLocaleTimeString()}（${Math.round(outage.wait / 1000)}s，连续第 ${outage.hits} 次）`
+        );
+        return downstream;
+      }
+      /* 0.13.2：退避期内**任何**失败都不动作——本机半死时 5xx/429 也多半是代理掐的，
+       * 记了熔断就是拿本机问题烧好端点。等退避结束再评估。 */
+      if (health.localOutageActive()) {
+        warn(
+          `本机出口退避期内收到 ${failKind} 失败（${code || "?"}）——不记熔断、不切换（退避到 ` +
+            `${new Date(health.localOutageUntilMs()).toLocaleTimeString()}）`
+        );
+        return downstream;
+      }
+      /* 0.13.2：非审查类 422（如「reasoning effort is not supported for this model」）
+       * 是请求配置问题，换谁都会再坏一次——按 INVALID_REQUEST 语义原样放行：
+       * 不剥图、不换源、不代发、不记端点熔断。 */
+      if (Number(failure?.status) === 422 && !isContentScreeningFailure(failure)) {
+        log(
+          `${routeLabel({ provider })} 返回普通 422（${code || "HTTP 422"}：${String(failure?.message ?? "").slice(0, 120)}）——` +
+            `不是内容审查，按请求配置问题处理：不救援不切换`
+        );
+        return downstream;
+      }
       const from =
         st.baseRoute && st.baseRoute.provider === provider
           ? st.baseRoute
           : { provider, model: st.baseRoute?.model };
-      recordBreaker(from.provider, from.model, code, failure, cfg.breakerMinutes, cfg);
+      health.recordBreaker(from.provider, from.model, code, failure, cfg.breakerMinutes, cfg);
       st.tried.add(routeKey(from));
       /* 2026-12-09 定案（真机全链路取证后改的架构）：
        * 内容筛（422）在 step 内**只做一件事**——剥旧图 + 同模型重发一次。
@@ -1301,8 +1183,8 @@ export function apply(ctx, rawConfig = {}) {
        * 十几到几十分钟（实测 17:14 回合 729s 中止、17:36 回合 1667s 中止；裸调 API
        * 纯文本 1.7s、带图 120s 超时，与体量无关）。剥图是「请求里换占位」不是删账——
        * 与 422 救援同一条 image/offload 协议，账本一字不动。 */
-      const timeoutKind = classifyFailure(failure).kind;
-      if (!screening && timeoutKind === "timeout" && !st.offloadRetried) {
+      /* 上面已分类：local 不会走到这（提前 return），timeout 才试剥图救援 */
+      if (!screening && failKind === "timeout" && !st.offloadRetried) {
         if (cfg.contentRescue?.enabled !== false && cfg.imageOffload?.enabled) {
           let removed = 0;
           try {
@@ -1312,7 +1194,7 @@ export function apply(ctx, rawConfig = {}) {
           }
           if (removed > 0) {
             st.offloadRetried = true;
-            breakers.delete(pairKey(from.provider, from.model)); // 剥图能解的话端点本身没坏
+            health.clearBreaker(from.provider, from.model); // 剥图能解的话端点本身没坏
             warn(
               `${routeLabel(from)} 请求超时（${code || "TIMEOUT"}）——先剥掉最旧的 ${removed} 张图` +
                 `（请求里换占位，账本不动），同模型重试一遍；不换源`
@@ -1337,7 +1219,7 @@ export function apply(ctx, rawConfig = {}) {
           }
           if (removed > 0) {
             st.offloadRetried = true;
-            breakers.delete(pairKey(from.provider, from.model)); // 剥图解决了，端点本身没坏，别让它白歇
+            health.clearBreaker(from.provider, from.model); // 剥图解决了，端点本身没坏，别让它白歇
             warn(
               `${routeLabel(from)} 的内容被上游内容审查拒绝（${code}）——` +
                 `按图片上限 ${cfg.imageOffload.maxImages} 张剥掉最旧的 ${removed} 张（账本不动，请求里换占位），` +
@@ -1356,9 +1238,10 @@ export function apply(ctx, rawConfig = {}) {
         log(`${routeLabel(from)} 失败（${code}），本回合已切换 ${st.switches} 次（上限 ${cfg.maxSwitches}），不再切换`);
         return downstream;
       }
-      /* 故障发生时补齐缺失/过期的备选延迟数据，再作选择。探测仅覆盖用户明确配置的
-       * chain/兜底，不扫描全 provider；每条 call 探测最多 1 token。新鲜数据复用 30 分钟，
-       * 避免每次失败都产生探测成本。若另一个会话正在探测，则使用现有缓存与链顺序。 */
+      /* 0.17.0：救火**不等**探测——按已知健康数据/链顺序先切，探测放后台补数据
+       * （failover 触发的补测照旧不触发巡检，防双切；同目标探测由 latencyRunning 闸住）。
+       * 此前这里同步 await 整轮探测：链上多个候选时把救火拖慢 1-3 秒，而探测数据
+       * 只是排序加分项，不值得阻塞切换。 */
       const now = Date.now();
       const configuredLatencyTargets = [...cfg.chain, ...(cfg.contentFallback ? [cfg.contentFallback] : [])];
       const needsLatencyRefresh = configuredLatencyTargets.some((entry) => {
@@ -1366,26 +1249,59 @@ export function apply(ctx, rawConfig = {}) {
         return !row || !row.at || now - Date.parse(row.at) > 30 * 60_000;
       });
       if (needsLatencyRefresh && !latencyRunning && configuredLatencyTargets.length) {
-        try {
-          /* evaluateAutoShift:false —— 这里只补数据；巡检自动切换在失败处理中途
-           * 抢切会和下面的 pickCandidate 双切换（0.9.1 修）。 */
-          await runLatencyProbe("failover", { evaluateAutoShift: false });
-        } catch (probeError) {
-          warn(`故障切换前延迟探测失败，回退配置顺序：${probeError?.message ?? probeError}`);
-        }
+        runLatencyProbe("failover", { evaluateAutoShift: false }).catch((probeError) =>
+          warn(`后台延迟探测失败（不影响本次切换）：${probeError?.message ?? probeError}`)
+        );
       }
-      const cand = await pickCandidate(st, from, cfg);
+      /* 0.17.0：构造能力匹配的请求形状（可选，全空 = 门禁直通）。
+       * hasImages：会话里有未剥离的 retained 图片（最硬的能力约束——NIM 422 实测）；
+       * reasoningEffort / maxTokens：从落盘的请求头配置透传。上下文窗口没有可靠的
+       * 会话 token 输入，第一版不检查（info 字段缺失本就跳过）。 */
+      const capabilityNeed = (() => {
+        try {
+          const headerCfg = typeof agent?.session?.requestHeader === "function" ? agent.session.requestHeader()?.config : undefined;
+          const hasImages = sessionHasLiveImages(ctx, agent, sessionId);
+          const maxTokens = Number(headerCfg?.maxTokens) > 0 ? Number(headerCfg.maxTokens) : undefined;
+          const reasoningEffort = typeof headerCfg?.reasoningEffort === "string" ? headerCfg.reasoningEffort : undefined;
+          if (!hasImages && maxTokens === undefined && reasoningEffort === undefined) return null;
+          return { hasImages, maxTokens, reasoningEffort };
+        } catch {
+          return null;
+        }
+      })();
+      /* 0.14.3：宽容期内上次切换仍未决——现在发起新切换会与晚到写入双写竞态。
+       * 状态机的拒绝必须拦住**实际动作**（0.14.2 复核：begin 拒绝曾被忽略，selectModel 照发），
+       * 所以 begin 提到挑候选之前：被拒就连候选都不挑。 */
+      const switchTimeoutMs = cfg.routeSwitchTimeoutMs ?? 2500;
+      const recoveryOpId = recovery.nextOpId();
+      const begun = recovery.begin(sessionId, payload.turn ?? 0, recoveryOpId);
+      if (!begun.ok) {
+        warn(
+          `会话 ${String(sessionId).slice(0, 14)}… 上次切换仍未决（${begun.why}），本次失败（${code}）不再发起新切换——` +
+            `等对账确认或稍后重发`
+        );
+        return downstream;
+      }
+      const cand = await selector.pickCandidate(st, from, cfg, { capability: capabilityNeed });
       const chosen = cand && routeKey(cand) === routeKey(from) ? undefined : cand;
       if (!chosen) {
+        recovery.markSwitchFailed(sessionId, payload.turn ?? 0, recoveryOpId, "没有可用备选"); // 回收悬挂的 switching
         log(`${routeLabel(from)} 失败（${code}${failure?.status ? `，HTTP ${failure.status}` : ""}），没有可用备选（或挑中的就是它自己），不切换`);
         return downstream;
       }
       st.tried.add(routeKey(chosen));
       /* 2026-12-09：真机通道是 sessionController.selectModel()，宿主没有 agent.model.select
-       * （旧写法一直空转——这是几十次 422 一次切换都没落下的根因）。 */
-      const switchResult = await selectRoute(sessionId, agent, chosen);
+       * （旧写法一直空转——这是几十次 422 一次切换都没落下的根因）。
+       * 0.14.0：切换动作走恢复状态机——begin(switching) → markSwitched/failed，
+       * operationId 全程携带（不变量 1），只有真正写进宿主才算 switched（不变量 2）。 */
+      const switchResult = await selectRoute(sessionId, agent, chosen, switchTimeoutMs, {
+        sessionId,
+        turn: payload.turn ?? 0,
+        operationId: recoveryOpId
+      });
       if (switchResult.ok) {
         const actual = switchResult.selected ?? chosen; // 宿主归一化后的真实路由
+        recovery.markSwitched(sessionId, payload.turn ?? 0, recoveryOpId, actual);
         st.currentRoute = { provider: actual.provider, model: actual.model };
         st.override = { provider: actual.provider, model: actual.model, since: Date.now() };
         st.switches += 1;
@@ -1393,8 +1309,7 @@ export function apply(ctx, rawConfig = {}) {
         const whyLabel = chosen.why === "chain" ? "配置链" : "同模型换源";
         const { kind: failKind } = classifyFailure(failure);
         const passiveMs = (() => {
-          const s = routeSamples.get(`${actual.provider}\u0000${actual.model ?? ""}`);
-          return s && s.ttft.length >= 3 ? medianOf(s.ttft) : null;
+                    return health.medianTtftOf(actual.provider, actual.model);
         })();
         recent.unshift({
           at: new Date().toISOString(),
@@ -1417,12 +1332,24 @@ export function apply(ctx, rawConfig = {}) {
             `已把会话切到 ${routeLabel(actual)}（${whyLabel}）；` +
             `当前回合按原错误结束，重发即跑在 ${routeLabel(actual)} 上`
         );
+      } else if (/没确认切换|没在 \d+ms 内/.test(String(switchResult.why ?? ""))) {
+        /* 0.14.1：超时是「未决」不是失败——宿主可能仍在写入（晚到会覆盖用户的手动
+         * 选择）。标 uncertain：本回合不重试、不代发，也**不**建议用户「手动切换」
+         * （那会在旧操作未决时制造双写竞态）。 */
+        recovery.markUncertain(sessionId, payload.turn ?? 0, recoveryOpId, switchResult.why);
+        warn(
+          `${routeLabel(from)} 失败（${code}），切到 ${routeLabel(chosen)} 的操作未决（${switchResult.why}）——` +
+            `宿主可能仍在写入；等对账确认或稍后重发，本回合不再动作`
+        );
       } else {
+        recovery.markSwitchFailed(sessionId, payload.turn ?? 0, recoveryOpId, switchResult.why);
         warn(
           `${routeLabel(from)} 失败（${code}），备选 ${routeLabel(chosen)} 没能写进会话（${switchResult.why}）；` +
             `请手动在模型选择里切换`
         );
       }
+      afterRouteSettle(sessionId); // 0.14.2：被推迟的晚到对账，在操作 settle 后重新入队
+      recovery.cap();
       return downstream;
     } catch (error) {
       warn(`决策失败，按默认处理：${error?.message ?? error}`);
@@ -1463,13 +1390,98 @@ export function apply(ctx, rawConfig = {}) {
    *    完全不同（前者要改插件，后者要改配置），日志不能混成一句；
    *  - selected 是宿主归一化后的真实路由（selectModel 内部会过 resolveCallConfig），
    *    记 tried / 展示都用它，别用我们请求时的原值（2026-12-09 子代理审查抓的）。 */
-  function selectRoute(sessionId, agent, selection, timeoutMs = 2500) {
+  /** 0.14.2：每会话串行的路由对账 worker。晚到写入/权威路由变化时入队：
+   *  写入当前权威路由 → settle 后检查版本 → 版本变了（对账期间用户又换模型/
+   *  新操作切换）就用最新权威路由再来一轮（最多 3 轮）→ 最终失败明说
+   *  「应选 X，实际可能是 Y」。链式排队保证同会话不并发写。 */
+  const reconcileChains = new Map(); // sessionId -> Promise
+
+  function enqueueReconcile(sessionId, reason, staleRoute) {
+    if (!sessionId) return;
+    const prev = reconcileChains.get(sessionId) ?? Promise.resolve();
+    const next = prev
+      .then(() => reconcileAuthority(sessionId, reason, staleRoute))
+      .catch((err) => warn(`会话 ${String(sessionId).slice(0, 14)}… 路由对账异常：${err?.message ?? err}`));
+    reconcileChains.set(sessionId, next);
+    next.then(() => {
+      if (reconcileChains.get(sessionId) === next) reconcileChains.delete(sessionId);
+    });
+  }
+
+  async function reconcileAuthority(sessionId, reason, staleRoute) {
+    if (disposed) return;
+    let rec = recovery.stateOf(sessionId);
+    if (!rec) return;
+    /* 活跃未决操作期间不开写：等它 settle（markPendingReconcile 保证会再入队），
+     * 否则对账写入会和正在飞的选择互相打架。 */
+    if (rec.state === "switching" || rec.state === "uncertain") {
+      recovery.markPendingReconcile(sessionId);
+      log(`会话 ${String(sessionId).slice(0, 14)}… 路由对账推迟：恢复操作 ${rec.operationId} 仍在 ${rec.state}，settle 后再写权威路由`);
+      return;
+    }
+    for (let round = 1; round <= 3; round += 1) {
+      if (disposed) return;
+      rec = recovery.stateOf(sessionId);
+      const target = rec?.authorityRoute;
+      if (!target) return; // 没有权威路由可写（等活跃操作 settle 产生一个）
+      const versionAtStart = rec.authorityVersion ?? 0;
+      const ok = await writeAuthorityRoute(sessionId, target);
+      if (disposed) return;
+      if (!ok) {
+        warn(
+          `会话 ${String(sessionId).slice(0, 14)}… 路由对账失败（第 ${round} 轮，${reason}）——` +
+            `请手动确认模型选择：应选 ${routeLabel(target)}${staleRoute ? `，当前实际可能是 ${routeLabel(staleRoute)}` : ""}`
+        );
+        return;
+      }
+      const after = recovery.stateOf(sessionId);
+      if ((after?.authorityVersion ?? 0) === versionAtStart) {
+        log(`会话 ${String(sessionId).slice(0, 14)}… 路由对账完成：会话已恢复到 ${routeLabel(target)}（${reason}）`);
+        return;
+      }
+      log(`会话 ${String(sessionId).slice(0, 14)}… 对账期间权威路由变化（v${versionAtStart} → v${after.authorityVersion}），用最新路由再对账一轮`);
+    }
+    warn(`会话 ${String(sessionId).slice(0, 14)}… 路由对账连续 3 轮追不上权威路由变化，停止自动对账——请手动确认模型选择`);
+  }
+
+  async function writeAuthorityRoute(sessionId, target) {
+    const controller = safeGet("sessionController");
+    if (!controller || typeof controller.selectModel !== "function") return false;
+    let timer;
+    try {
+      await Promise.race([
+        Promise.resolve(controller.selectModel({ sessionId, provider: target.provider, model: target.model })),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("对账写入超时")), 2500);
+          if (typeof timer?.unref === "function") timer.unref();
+        })
+      ]).finally(() => clearTimeout(timer));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 活跃操作 settle 后检查：若有被推迟的对账（晚到确认到达时操作还在飞），
+   *  此刻用最新权威路由重新入队。 */
+  function afterRouteSettle(sessionId) {
+    if (!sessionId) return;
+    const rec = recovery.stateOf(sessionId);
+    if (rec?.pendingReconcile && rec.state !== "switching" && rec.state !== "uncertain" && rec.authorityRoute) {
+      recovery.takePendingReconcile(sessionId);
+      enqueueReconcile(sessionId, "未决操作落定后的对账", null);
+    }
+  }
+
+  function selectRoute(sessionId, agent, selection, timeoutMs = 2500, opInfo = null) {
     const controller = safeGet("sessionController");
     if (controller && typeof controller.selectModel === "function" && sessionId) {
       /* 宿主 selectModel 内部会 listModels/resolveCallConfig，都没接 signal：
        * 一个挂死的端点能把调用方永久钉住（request-error 里 await 它时连「停止」都解不开，
        * 因为 agent-loop 的 throwIfAborted 在 waterfall 之后才跑）。这里加硬超时：
-       * 超时按「没切成功」处理——它只影响下一回合的持久选择，不必在本 step 内完成。 */
+       * 超时按「没切成功」处理——它只影响下一回合的持久选择，不必在本 step 内完成。
+       * 0.14.0：超时放弃后宿主那边**可能仍会完成写入**——work 继续挂着，结果交给
+       * recovery.reconcileLate 只做审计（不变量 3：晚到确认不推进、不覆盖新选择）。 */
       const work = (async () => {
         const prevDefault = (() => {
           try {
@@ -1503,6 +1515,26 @@ export function apply(ctx, rawConfig = {}) {
         timer = setTimeout(() => resolve(undefined), timeoutMs);
         if (typeof timer?.unref === "function") timer.unref();
       });
+      /* 晚到确认的对账通道：race 超时/放弃后 work 仍在跑——它的最终结果（无论成败）
+       * 交给 reconcileLate：仍有效则按事实推进；与当前权威路由冲突则入队串行对账
+       * （副作用层面的不变量 3：插件撤不回宿主已发生的 select，只能对账纠偏）。 */
+      if (opInfo) {
+        const ackLate = (outcome) => {
+          const ack = recovery.reconcileLate(opInfo.sessionId, opInfo.turn, opInfo.operationId, outcome);
+          if (ack.audited && outcome.ok) {
+            const rec = recovery.stateOf(opInfo.sessionId);
+            if (rec && (rec.state === "switching" || rec.state === "uncertain")) {
+              recovery.markPendingReconcile(opInfo.sessionId); // 新操作仍在飞：settle 后再对账
+            } else if (ack.authorityRoute) {
+              enqueueReconcile(opInfo.sessionId, "晚到的旧切换写入", ack.staleRoute);
+            }
+          }
+        };
+        work.then(
+          (r) => ackLate({ ok: true, result: { selected: r?.selected ?? r } }),
+          (err) => ackLate({ ok: false, error: String(err?.message ?? err) })
+        );
+      }
       return Promise.race([work.then((r) => ({ ok: true, result: r }), (err) => ({ ok: false, why: `宿主拒收这次切换：${err?.message ?? err}` })), timeout.then(() => ({ ok: false, why: `宿主 ${timeoutMs}ms 内没确认切换（端点可能挂死）` }))])
         .then((outcome) => {
           clearTimeout(timer);
@@ -1537,6 +1569,12 @@ export function apply(ctx, rawConfig = {}) {
   const continuesBySession = new Map(); // sessionId -> { turn, count }
   /** 内容筛 turn 级救援链：sessionId -> { turn, count, tried:Set, offloaded, lastWhy, lastTo } */
   const screeningRescue = new Map();
+  /** 0.14.0 恢复状态机：失败→切路由→续跑→成功/终止，per-session 串行（见 createRecoveryCoordinator） */
+  const recovery = createRecoveryCoordinator({
+    log: (msg) => log(msg),
+    warn: (msg) => warn(msg),
+    uncertainGraceMs: getCfg().routeSwitchUncertainGraceMs ?? 30_000
+  });
   let promptSeq = 0;
   /** 待触发的救援定时器（插件卸载时清掉，别在宿主已经卸载后还去动会话） */
   const pendingRescueTimers = new Set();
@@ -1553,11 +1591,27 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
+  /* 0.16.0：熔断快照写盘心跳（interval 建在 getCfg/覆盖层声明之后，避免 TDZ；
+   * unref：宿主退出不被它拖住。节流的真正保护是 snapshotVersion 比对——interval
+   * 间隔不是保护边界，测试可把它缩到毫秒级）。 */
+  const healthSnapshotIntervalMs = Math.max(1, getCfg().healthSnapshotIntervalMs ?? 10_000);
+  const snapshotTimer = setInterval(() => {
+    if (disposed) return;
+    persistHealthSnapshot().catch(() => {});
+  }, healthSnapshotIntervalMs);
+  if (typeof snapshotTimer?.unref === "function") snapshotTimer.unref();
+
   /* 插件卸载时把还没跑的救援定时器清掉：宿主已经卸了我们，就别再去动会话状态。 */
   ctx.effect(() => () => {
     disposed = true;
     for (const timer of pendingRescueTimers) clearTimeout(timer);
     pendingRescueTimers.clear();
+    /* 0.16.1：定时器本体也要清——disposed 只让回调不干活，不 clear 的话热重载
+     * 多次会累积一批每 10s 空转的 interval（闭包也不释放）。 */
+    clearInterval(snapshotTimer);
+    /* 0.16.1：卸载补写等飞行写入 settle 后再跑一次（串行链保证读到最新版本），
+     * 把 Promise 交给 effect 销毁流程——能等待的宿主不会丢最后一批变更。 */
+    return persistHealthSnapshot();
   }, "dsh-model-failover: rescue timers");
 
   /* 0.13.0：普通失败后的自动续跑。request-error 在 step 级已经切好路由（st.override），
@@ -1573,6 +1627,11 @@ export function apply(ctx, rawConfig = {}) {
     if (disposed) return;
     if (cfg.autoContinue?.enabled === false) return;
     if (session?.header?.origin === "subagent") return;
+    /* 0.13.2：本机出口退避期内不代发——新回合只会撞同一个死代理，还占救援额度 */
+    if (health.localOutageActive()) {
+      log(`会话 ${String(session?.id ?? "?").slice(0, 14)}… 本机出口退避期内，不自动续跑`);
+      return;
+    }
     const { kind } = classifyFailure(failure);
     if (!["rpm", "tpm", "account", "concurrency", "server", "timeout"].includes(kind)) return;
     const sessionId = session?.id;
@@ -1580,12 +1639,20 @@ export function apply(ctx, rawConfig = {}) {
     const agentsSvc = safeGet("agents");
     const agent = agentsSvc && typeof agentsSvc.get === "function" ? agentsSvc.get(sessionId) : null;
     const st = stateFor(agent?.id ?? sessionId, turn);
-    if (!st.override) {
-      log(`会话 ${String(sessionId).slice(0, 14)}… ${kind} 失败，但没有可切的路由，不自动续跑`);
+    /* 0.14.0：续跑资格由恢复状态机裁决——只有本回合**真正完成路由切换**（switched）
+     * 才允许进 continuing 代发「继续」（不变量 2）；switching 未决 / failed / cancelled
+     * / 旧回合的操作一律不代发。 */
+    const op = recovery.stateOf(sessionId);
+    if (!op || op.turn !== turn || op.state !== "switched") {
+      log(
+        `会话 ${String(sessionId).slice(0, 14)}… ${kind} 失败，本回合没有已确认的路由切换` +
+          `（${op ? `操作 ${op.operationId} 状态 ${op.state}、turn ${op.turn}` : "无恢复操作"}），不自动续跑`
+      );
       return;
     }
-    if (routeRateCooling(st.override.provider, st.override.model)) {
-      log(`会话 ${String(sessionId).slice(0, 14)}… 失败后已切到 ${routeLabel(st.override)}，但新路由在 429 冷却里，不自动续跑`);
+    const switchedTo = op.switchedTo ?? st.override;
+    if (switchedTo && health.routeRateCooling(switchedTo.provider, switchedTo.model)) {
+      log(`会话 ${String(sessionId).slice(0, 14)}… 失败后已切到 ${routeLabel(switchedTo)}，但新路由在 429 冷却里，不自动续跑`);
       return;
     }
     const rec = failoverContinues.get(sessionId) ?? { turn: undefined, count: 0 };
@@ -1596,6 +1663,11 @@ export function apply(ctx, rawConfig = {}) {
       warn(`会话 ${String(sessionId).slice(0, 14)}… 连续失败救援已达 ${rec.count} 次（上限 ${maxContinues}），停止自动续跑`);
       return;
     }
+    const cont = recovery.beginContinue(sessionId, turn, op.operationId);
+    if (!cont.ok) {
+      log(`会话 ${String(sessionId).slice(0, 14)}… 恢复状态机拒绝续跑（${cont.why}），不代发`);
+      return;
+    }
     rec.turn = turn;
     rec.count += 1;
     failoverContinues.set(sessionId, rec);
@@ -1604,12 +1676,20 @@ export function apply(ctx, rawConfig = {}) {
     const timer = setTimeout(() => {
       pendingRescueTimers.delete(timer);
       if (disposed) return;
+      /* 代发前再验一次状态：排队这一拍里可能被手动换模型作废（不变量 3） */
+      const nowOp = recovery.stateOf(sessionId);
+      if (!nowOp || nowOp.operationId !== op.operationId || nowOp.state !== "continuing") {
+        log(`会话 ${String(sessionId).slice(0, 14)}… 排队期间恢复操作已失效（${nowOp ? nowOp.state : "无"}），不代发`);
+        rec.count = Math.max(0, rec.count - 1); // 没递出去不占额度
+        return;
+      }
       const text = cfg.autoContinue?.promptText ?? "继续";
       warn(
-        `会话 ${String(sessionId).slice(0, 14)}… ${kind} 失败，已切到 ${routeLabel(st.override)}，自动代发「继续」接着跑（${rec.count}/${maxContinues}）`
+        `会话 ${String(sessionId).slice(0, 14)}… ${kind} 失败，已切到 ${routeLabel(switchedTo)}，自动代发「继续」接着跑（${rec.count}/${maxContinues}）`
       );
       queueContinue(sessionId, `failover-${turn}-${rec.count}`, text, () => {
         rec.count = Math.max(0, rec.count - 1);
+        recovery.finish(sessionId, turn, "failed", "prompt-failed"); // 没递进去：恢复操作按失败收尾
       });
     }, 0);
     pendingRescueTimers.add(timer);
@@ -1672,6 +1752,11 @@ export function apply(ctx, rawConfig = {}) {
     if (disposed) return;
     const sessionId = session?.id;
     if (!sessionId) return;
+    /* 0.13.2：本机出口退避期内不救援——换源/续写都会撞同一个死代理 */
+    if (health.localOutageActive()) {
+      log(`会话 ${String(sessionId).slice(0, 14)}… 本机出口退避期内，跳过内容筛救援`);
+      return;
+    }
     /* 子代理会话排除（2026-12-05 定案）：父代理在子代理 turn 结束时已拿到（失败/截断的）
      * 结果继续往下走，此时给子会话续写/换源都是错位动作。主会话照常救援。 */
     if (session?.header?.origin === "subagent") return;
@@ -1774,8 +1859,8 @@ export function apply(ctx, rawConfig = {}) {
         st.offloadRetried = true;
         rec.lastWhy = `剥旧图（${removed} 张）`;
         rec.lastTo = routeLabel(from);
-        breakers.delete(pairKey(from.provider, from.model)); // 剥图就能过，端点本身没坏
-        if (routeRateCooling(from.provider, from.model)) {
+        health.clearBreaker(from.provider, from.model); // 剥图就能过，端点本身没坏
+        if (health.routeRateCooling(from.provider, from.model)) {
           /* 图剥了但这条路由还在 429 冷却里：在原模型上重发只会给上游阶梯 +1 命中，
            * 改走 ② 同模型换源（换别的 key 的同一个模型）。 */
           log(`${routeLabel(from)} 剥了图但仍在 429 冷却里，改走同模型换源`);
@@ -1804,11 +1889,15 @@ export function apply(ctx, rawConfig = {}) {
     let cand = null;
     for (let i = 0; i < 4; i += 1) {
       const tried = new Set([...(st.tried ?? []), ...rec.tried, ...attempts.map(routeKey)]);
-      const alt = await pickCandidate({ ...st, tried }, from, cfg, { sameModelOnly: true });
+      const alt = await selector.pickCandidate({ ...st, tried }, from, cfg, { sameModelOnly: true });
       let next = alt ? { ...alt, why: "content-rescue-same-model" } : null;
       if (!next && !fallbackTried && cfg.contentFallback) {
-        next = { ...cfg.contentFallback, why: "content-rescue-fallback" };
         fallbackTried = true;
+        /* 0.13.2：兜底不再旁路护栏——被 excludeProviders 排除、熔断/限流/账户冷却中的
+         * contentFallback 一律不切（用户说不要的就是不要，冷却中的切过去也是白撞）。 */
+        const gate = selector.eligibleRoute(cfg.contentFallback, cfg, tried);
+        if (gate.ok) next = { ...cfg.contentFallback, why: "content-rescue-fallback" };
+        else log(`内容兜底 ${routeLabel(cfg.contentFallback)} 当前不可用（${gate.why}），不切`);
       }
       if (!next) break;
       if (routeKey(next) === routeKey(from)) {
@@ -1818,15 +1907,41 @@ export function apply(ctx, rawConfig = {}) {
       }
       if (attempts.some((a) => routeKey(a) === routeKey(next))) break;
       attempts.push(next);
-      switchResult = await selectRoute(sessionId, agent, next);
+      /* 0.14.0：每次尝试一个新恢复操作（begin 自动作废上一个未决/失败操作）。
+       * 0.14.3：宽容期内上次切换仍未决 → 停手（不检查返回值就会照发 selectModel，
+       * 与晚到写入双写竞态——0.14.2 复核抓的接线阻断）。 */
+      const rescueOpId = recovery.nextOpId();
+      const begun = recovery.begin(sessionId, turn, rescueOpId);
+      if (!begun.ok) {
+        rec.actedTurn = turn;
+        rec.lastWhy = `上次切换仍未决（${begun.why}），停手等对账`;
+        warn(`会话 ${short}… 内容筛救援：${rec.lastWhy}`);
+        return;
+      }
+      switchResult = await selectRoute(sessionId, agent, next, cfg.routeSwitchTimeoutMs ?? 2500, {
+        sessionId,
+        turn,
+        operationId: rescueOpId
+      });
       if (disposed) return; // 飞行中卸载：别再往下写
       if (switchResult.ok) {
+        recovery.markSwitched(sessionId, turn, rescueOpId, switchResult.selected ?? next);
         cand = next;
         break;
       }
+      if (/没确认切换|没在 \d+ms 内/.test(String(switchResult.why ?? ""))) {
+        /* 0.14.1：超时未决——下面的「停手」分支照走，但状态记 uncertain 不记 failed */
+        recovery.markUncertain(sessionId, turn, rescueOpId, switchResult.why);
+      } else {
+        recovery.markSwitchFailed(sessionId, turn, rescueOpId, switchResult.why);
+      }
       /* 超时 = 未决：宿主那边可能还在按序写 selection（按 agent 串行），
        * 再试下一个会写出第二条互相打架的选择，宁可停手等下一回合。 */
-      if (/没确认切换|没在 \d+ms 内/.test(String(switchResult.why ?? ""))) break;
+      if (/没确认切换|没在 \d+ms 内/.test(String(switchResult.why ?? ""))) {
+        afterRouteSettle(sessionId);
+        break;
+      }
+      afterRouteSettle(sessionId);
       rec.tried.add(routeKey(next)); // 宿主拒收这个源，别在同一回合再选它
       warn(`没能切到 ${routeLabel(next)}（${switchResult.why}），试下一个候选`);
     }
@@ -1842,7 +1957,7 @@ export function apply(ctx, rawConfig = {}) {
     const actual = switchResult.selected ?? cand; // 宿主归一化后的真实路由
     rec.tried.add(routeKey(actual));
     rec.actedTurn = turn;
-    recordBreaker(from.provider, from.model, code, failure, cfg.breakerMinutes, cfg);
+    health.recordBreaker(from.provider, from.model, code, failure, cfg.breakerMinutes, cfg);
     st.tried.add(routeKey(actual));
     st.currentRoute = { provider: actual.provider, model: actual.model };
     st.override = { provider: actual.provider, model: actual.model, since: Date.now() };
@@ -1881,15 +1996,25 @@ export function apply(ctx, rawConfig = {}) {
       if (reason.kind === "completed") {
         continuesBySession.delete(sessionId); // 正常完成 → 连续续写计数清零
         screeningRescue.delete(sessionId); // 救援链收敛（下一条 422 重新计数）
+        failoverContinues.delete(sessionId); // 0.13.1：成功收尾归还失败救援额度（否则一个会话一生只配 3 次）
+        recovery.finish(sessionId, event.data?.turn ?? 0, "succeeded", "turn-completed"); // 0.14.0：状态机收尾（turn 不匹配自动拒绝）
+        recovery.cap();
         return;
       }
       if (reason.kind === "aborted") {
         continuesBySession.delete(sessionId);
         screeningRescue.delete(sessionId); // 用户按了停止 = 救援链到此为止，别让旧计数活在几小时后
+        failoverContinues.delete(sessionId); // 用户主动中止同理：下一条消息从零计数（中止是用户意志，不是救援预算的消耗）
+        recovery.cancel(sessionId, "user-aborted"); // 0.14.0：活跃恢复操作一并作废（不变量 3：中止后的推进全部被拒）
         return;
       }
       if (reason.kind === "error") {
         continuesBySession.delete(sessionId);
+        /* 上一轮恢复操作若在 continuing（代发过「继续」），这一轮又报错 = 续跑失败收尾 */
+        const prevRec = recovery.stateOf(sessionId);
+        if (prevRec && prevRec.state === "continuing") {
+          recovery.finish(sessionId, event.data?.turn ?? 0, "failed", "continue-turn-errored");
+        }
         const failure = failureOfError(reason.error);
         if (!isContentScreeningFailure(failure)) {
           screeningRescue.delete(sessionId);
@@ -1918,6 +2043,11 @@ export function apply(ctx, rawConfig = {}) {
       if (reason.kind !== "max-tokens") return;
       screeningRescue.delete(sessionId); // 截断续写是新的一段，旧救援计数不该继承
       if (!cfg.autoContinue?.enabled) return;
+      /* 0.13.2：本机出口退避期内不代发——续写的新请求只会撞同一个死代理 */
+      if (health.localOutageActive()) {
+        log(`会话 ${String(sessionId).slice(0, 14)}… 本机出口退避期内，不自动续写`);
+        return;
+      }
       /* 子代理（subagent）会话排除（2026-12-05）：父代理在子代理 turn 结束时已经
        * 拿到截断的部分结果继续往下走了——此时递「继续」给子会话，续写内容无人
        * 接收（错位）。子代理的截断由派发侧控制（任务说明里要求精炼输出）。 */
@@ -1931,7 +2061,7 @@ export function apply(ctx, rawConfig = {}) {
           return undefined;
         }
       })();
-      if (headerCfg?.provider && routeRateCooling(headerCfg.provider, headerCfg.model)) {
+      if (headerCfg?.provider && health.routeRateCooling(headerCfg.provider, headerCfg.model)) {
         log(
           `会话 ${String(sessionId).slice(0, 14)}… 输出被截断，但当前路由 ${headerCfg.provider}/${headerCfg.model} 在 429 冷却里，不自动续写`
         );
@@ -2072,40 +2202,20 @@ export function apply(ctx, rawConfig = {}) {
     return rows;
   }
 
-  function breakerRows() {
-    const now = Date.now();
-    const alive = [];
-    for (const [key, bk] of breakers) {
-      /* 0.12.0：过期的熔断记录不再删除——保留 hits 供状态机判定 half_open 与阶梯
-       * 递增（删掉就等于重置阶梯，下轮又要从 2 分钟重新爬）。只过滤展示。 */
-      if (now >= bk.until) continue;
-      const i = key.indexOf("\u0000");
-      alive.push({
-        provider: key.slice(0, i),
-        model: key.slice(i + 1),
-        code: bk.code,
-        at: bk.at,
-        hits: bk.hits ?? 0,
-        restMs: bk.until - now
-      });
-    }
-    /* 先全量排序再截前 10（原来先 break 再排序 = 展示的是插入序前 10，不是最久的 10） */
-    alive.sort((x, y) => y.restMs - x.restMs);
-    return alive.slice(0, 10);
-  }
+  /* breakerRows 已搬至 route-health-store.js（0.15.0） */
 
   // ---------------------------------------------------------------- 延迟探测（0.7.0）
   /* 对「已配置的模型」逐条测延迟，给「该把哪条备选放在链前面」提供数据：
    *  - 目标 = 配置链 + 内容筛兜底（去重）；两者都空且 autoChain 开着时，
    *    退而求其次测每个认识的 provider 的目录（catalog 目标，无模型粒度）。
-   *  - call 模式（默认）发 maxTokens=1 的最小真实请求，取「第一个流 chunk」的耗时
-   *    （TTFB）：整条链路（认证 → 模型校验 → 上游推理起流）都走了一遍，链路任何一环
-   *    坏了都直接反映为探测失败——这正是故障转移要的信号。每条目标成本约 1 个 token。
+   *  - call 模式（默认）发 maxTokens=1 的最小真实请求，取首个正文 chunk 的耗时
+   *    （TTFT）为延迟、以流终局定成败：整条链路（认证 → 模型校验 → 上游推理起流）
+   *    都走了一遍，链路任何一环坏了都直接反映为探测失败——这正是故障转移要的信号。
+   *    每条目标成本约 1 个 token。
    *  - catalog 模式只测 listModels 的 RTT：零 token 成本，但只有 provider 粒度，
    *    且可能撞上适配器自己的目录缓存而偏小（仅供「这条线还通着」参考）。
    *  - 探测结果参与失败后的候选排序：30 分钟内健康结果按 TTFB 从低到高优先；
    *    没有新鲜数据时保留用户配置顺序。主动巡检仍只切当前路线探测不通的会话。 */
-  const latencyRows = new Map(); // `${provider}\u0000${model ?? ""}` -> { provider, model, mode, ok, ms, error, at }
   let latencyRunning = false;
   let latencyLastRun = null;
   let latencyLastAutoAt = 0;
@@ -2127,7 +2237,7 @@ export function apply(ctx, rawConfig = {}) {
     for (const c of cfg.chain) push(c.provider, c.model);
     if (cfg.contentFallback) push(cfg.contentFallback.provider, cfg.contentFallback.model);
     if (out.length === 0 && cfg.autoChain) {
-      for (const p of knownProviders()) push(p, null);
+      for (const p of selector.knownProviders()) push(p, null);
     }
     /* 巡检自动切换（0.8.0）开着时，把在册会话的当前路线也纳入探测——会话可能踩在
      * 一条既不在链里也不是兜底的路线上（用户手动选的/历史遗留），不测它就永远发现
@@ -2141,7 +2251,8 @@ export function apply(ctx, rawConfig = {}) {
     return out;
   }
 
-  /** call 模式：maxTokens=1 的最小真实请求，第一个 chunk（或流干净结束）即停表。
+  /** call 模式：maxTokens=1 的最小真实请求。首个正文 chunk 记 TTFT，**终局**（finish
+   *  chunk）定成败：stop/max-tokens/tool-calls 算通，error/aborted 算失败。
    *  任何一步失败（认证/模型不存在/上游报错/超时）都算探测失败，把原因带回去。 */
   async function probeCallTarget(target, timeoutMs) {
     const ac = new AbortController();
@@ -2159,21 +2270,33 @@ export function apply(ctx, rawConfig = {}) {
         messages: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
         maxTokens: 1,
         signal: ac.signal,
+        /* 0.13.1：标记这是探测——llm/stream 包装器只对它计节流，不进被动样本、
+         * 不清真实故障状态（1 token 的 ping 会把真实 TTFT 中位数和成功清零带歪）。
+         * 0.13.3：purpose 是正式字段名，xFailoverProbe 保留给旧覆盖层/兼容读法。 */
+        purpose: "failover-probe",
+        xFailoverProbe: true,
       });
       const t0 = Date.now();
+      let ttft = null;
       for await (const chunk of stream) {
-        /* finish error/aborted 是流内终局（422 那类也会走这里）——不算通 */
-        if (chunk?.type === "finish" && chunk.reason?.kind === "error") {
-          const f = chunk.reason.failure;
-          return { ok: false, error: `上游报错（${f?.code ?? "?"}）：${String(f?.message ?? "unknown").slice(0, 200)}` };
+        if (chunk?.type === "finish") {
+          const kind = chunk.reason?.kind;
+          if (kind === "error") {
+            const f = chunk.reason.failure;
+            return { ok: false, error: `上游报错（${f?.code ?? "?"}）：${String(f?.message ?? "unknown").slice(0, 200)}` };
+          }
+          if (kind === "aborted") return { ok: false, error: "请求被中止" };
+          if (kind === "stop" || kind === "max-tokens" || kind === "tool-calls") {
+            return { ok: true, ms: ttft ?? Date.now() - t0 };
+          }
+          return { ok: false, error: `未知终局（${String(kind ?? "?")}）` };
         }
-        if (chunk?.type === "finish" && chunk.reason?.kind === "aborted") {
-          return { ok: false, error: "请求被中止" };
-        }
-        return { ok: true, ms: Date.now() - t0 };
+        /* 首个正文 chunk 只记 TTFT（usage 等元数据不算正文），**必须继续读到终局**——
+         * 真实流形状存在「usage → finish(error)」：先到的 chunk 不代表这条路线赢了。 */
+        if (ttft === null && !isMetaChunk(chunk)) ttft = Date.now() - t0;
       }
-      /* 流干净地结束、一个 chunk 都没有：链路本身通了（空响应是另一回事） */
-      return { ok: true, ms: Date.now() - t0 };
+      /* 流结束也没有终局 chunk：不能当成功——没等到终局就是没测通（与上面同理） */
+      return { ok: false, error: "流意外结束（未收到终局 chunk）" };
     } catch (err) {
       if (timedOut || ac.signal.aborted) return { ok: false, error: `超时（>${timeoutMs}ms 没等到首响应）` };
       return { ok: false, error: String(err?.message ?? err).slice(0, 200) };
@@ -2231,6 +2354,11 @@ export function apply(ctx, rawConfig = {}) {
   async function maybeAutoShift(rows) {
     const cfg = getCfg();
     if (disposed || cfg.autoShift?.enabled !== true) return;
+    /* 0.13.3：本机出口退避期内不巡检——手动 /probe 也会走到这里，后台心跳拦不住它 */
+    if (health.localOutageActive()) {
+      log("本机出口退避期内，延迟巡检不评估、不切换");
+      return;
+    }
     const byKey = new Map(rows.map((r) => [`${r.provider}\u0000${r.model ?? ""}`, r]));
     const agentsSvc = safeGet("agents");
     const sessionsSvc = safeGet("sessions");
@@ -2274,18 +2402,17 @@ export function apply(ctx, rawConfig = {}) {
       }
       /* 探测通但该路由正在 429 冷却里（探测撞不到分钟窗口，真实请求刚撞过墙）——
        * 也算「坏路线」，让巡检把它切走；否则新会话踩在限流 key 上只能等用户手动切。 */
-      const cooling = routeRateCooling(from.provider, from.model);
+      const cooling = health.routeRateCooling(from.provider, from.model);
       if (cur.ok && !cooling) {
         skipped.healthy += 1;
         continue;
       }
       const chosen = rows
         .filter((r) => r.ok && r.model && !(r.provider === from.provider && r.model === from.model))
-        .filter((r) => !cfg.excludeProviders.has(r.provider))
-        .filter((r) => {
-          const bk = breakers.get(pairKey(r.provider, r.model));
-          return !bk || now >= bk.until;
-        })
+        /* 0.13.3：目的地与失败切换同走 eligibleRoute 统一护栏（排除/账户封锁/熔断/
+         * 限流一个不漏——此前自写过滤漏了 accountBlockedUntil，巡检会把会话切进
+         * 账户额度封锁中的 provider）。 */
+        .filter((r) => selector.eligibleRoute({ provider: r.provider, model: r.model }, cfg).ok)
         .sort((a, b) => (a.ms ?? Number.MAX_SAFE_INTEGER) - (b.ms ?? Number.MAX_SAFE_INTEGER))[0];
       if (!chosen) {
         skipped.healthy += 1;
@@ -2408,6 +2535,8 @@ export function apply(ctx, rawConfig = {}) {
       return; // 覆盖层损坏时按上一次成功的走都拿不到就跳过这一拍
     }
     if ((!cfg.latency.enabled && cfg.autoShift?.enabled !== true) || !cfg.latency.intervalMinutes) return;
+    /* 0.13.2：本机出口退避期内探测注定全失败——白烧一轮还把 latencyRows 刷成全红 */
+    if (health.localOutageActive()) return;
     if (Date.now() - latencyLastAutoAt < cfg.latency.intervalMinutes * 60_000) return;
     latencyLastAutoAt = Date.now();
     runLatencyProbe("auto").catch((err) => warn(`延迟探测失败：${err?.message ?? err}`));
@@ -2424,17 +2553,38 @@ export function apply(ctx, rawConfig = {}) {
   const throttleWindows = new Map(); // provider -> 请求时间戳[]
   const throttleWaiters = new Map(); // provider -> 排队中的请求数
 
-  const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+  /** 可被 signal 打断的 sleep：停止按钮不该被排队拖住（0.13.1）。 */
+  function sleepMs(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error("aborted while waiting for throttle slot"));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new Error("aborted while waiting for throttle slot"));
+      };
+      const timer = setTimeout(() => {
+        if (signal && typeof signal.removeEventListener === "function") signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      if (signal && typeof signal.addEventListener === "function") signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
 
-  /** 申请一个发送许可：窗口内已有 rpm 次就等窗口滑出（最多 maxWaitMs，超时放行——
-   *  宁可让上游 429 再由失败转移接手，也不把请求无限挂起）。 */
-  async function acquireThrottleSlot(provider) {
+  /** 申请一个发送许可：窗口内已有 rpm 次就等窗口滑出。maxWaitMs 是**总预算**——
+   *  进门先定 deadline，每轮按剩余预算等待（0.13.1 修复：以前每轮都重算
+   *  min(滑出时间, maxWaitMs)，慢窗口能把请求拖到任意久）。
+   *  等满仍超限：放行（上游若 429，failure 记账与切换逻辑照常兜着）。
+   *  signal 中止：立即放行（排队是节流的好意，停止请求优先于排队）。 */
+  async function acquireThrottleSlot(provider, signal) {
     const cfg = getCfg().throttle;
     if (!cfg.enabled) return;
     const { rpm, windowMs, maxWaitMs } = cfg;
     /* 0.12.0：窗口按「额度组」算——配了 providerGroups 时组内共享一个窗口
      *（同账户多 key 才不会被误当成多份 40 RPM）；默认每个 provider 独立。 */
     const slotKey = cfg.scope === "global" ? "__all__" : groupKeyOf(provider, getCfg());
+    const deadline = Date.now() + maxWaitMs;
     for (;;) {
       const now = Date.now();
       const times = (throttleWindows.get(slotKey) ?? []).filter((t) => now - t < windowMs);
@@ -2443,7 +2593,7 @@ export function apply(ctx, rawConfig = {}) {
         times.push(now);
         return;
       }
-      const wait = Math.min(times[0] + windowMs - now + 50, maxWaitMs);
+      const wait = Math.min(times[0] + windowMs - now + 50, deadline - now);
       if (wait <= 0) {
         /* 等满 maxWaitMs 还超限：放行（上游若 429，failure 记账与切换逻辑照常兜着） */
         times.push(Date.now());
@@ -2451,7 +2601,10 @@ export function apply(ctx, rawConfig = {}) {
       }
       throttleWaiters.set(slotKey, (throttleWaiters.get(slotKey) ?? 0) + 1);
       try {
-        await sleepMs(wait);
+        await sleepMs(wait, signal);
+      } catch {
+        /* 中止不打断请求本身：放行，让下游流自己处理 signal */
+        return;
       } finally {
         throttleWaiters.set(slotKey, Math.max(0, (throttleWaiters.get(slotKey) ?? 1) - 1));
       }
@@ -2463,49 +2616,51 @@ export function apply(ctx, rawConfig = {}) {
     const model = String(options?.model ?? "");
     /* waterfall 标准形状：返回包装后的 AsyncIterable，等许可再进入下游流。
      * llm-retry 在外层，它的每次重试都会再次进入这里——重试也计入窗口，正确。
-     * 顺带在流正常结束（stop / max-tokens）时清零该端点的阶梯命中：
+     * 顺带在流正常结束（stop / max-tokens / tool-calls）时清零该端点的阶梯命中：
      * 「一次成功请求清零阶梯」——和上游的惩罚语义对齐。 */
+    const isProbe = options?.purpose === "failover-probe" || options?.xFailoverProbe === true;
     return (async function* throttleStream() {
       try {
-        await acquireThrottleSlot(provider);
+        await acquireThrottleSlot(provider, options?.signal);
       } catch {
         /* 节流自身出错绝不拦请求：放行，让失败逻辑照常处理 */
       }
-      /* 0.12.0 被动记账：真实请求的 TTFT 与成败都进样本（零额外请求成本）。 */
+      /* 0.12.0 被动记账：真实请求的 TTFT 与成败都进样本（零额外请求成本）。
+       * 0.13.1：探测请求（xFailoverProbe）只计入节流——不进样本、不清阶梯、
+       * 不复位本机退避，免得三次 ping 就冒充「真实 TTFT 中位数」或宣布网络恢复。 */
       const t0 = Date.now();
       let firstAt = null;
       let succeeded = false;
+      let settled = false; // 是否该记样本：aborted（用户主动中止）不计成败
       try {
         for await (const chunk of next()) {
-          if (firstAt === null) firstAt = Date.now();
-          if (chunk?.type === "finish" && (chunk.reason?.kind === "stop" || chunk.reason?.kind === "max-tokens")) {
-            succeeded = true;
+          if (firstAt === null && !isMetaChunk(chunk)) firstAt = Date.now();
+          if (chunk?.type === "finish") {
+            const kind = chunk.reason?.kind;
+            /* tool-calls 是 DSH 里最常见的成功终局（agent 每一步工具调用都以它收尾），
+             * 漏了它会把正常工作流全记成失败、污染成功率与 degraded 判定。 */
+            succeeded = kind === "stop" || kind === "max-tokens" || kind === "tool-calls";
+            settled = kind !== "aborted";
           }
           yield chunk;
         }
       } catch (err) {
-        recordSample(provider, model, { ok: false, ttftMs: firstAt ? firstAt - t0 : null });
+        if (!isProbe && !isAbortLike(err)) {
+          health.recordSample(provider, model, { ok: false, ttftMs: firstAt ? firstAt - t0 : null });
+        }
         throw err;
       }
-      recordSample(provider, model, { ok: succeeded, ttftMs: firstAt ? firstAt - t0 : null });
-      if (succeeded && provider && model) {
-        const key = pairKey(provider, model);
-        const bk = breakers.get(key);
-        if (bk && bk.hits) breakers.set(key, { ...bk, hits: 0, until: 0 });
+      if (!isProbe && settled) {
+        health.recordSample(provider, model, { ok: succeeded, ttftMs: firstAt ? firstAt - t0 : null });
+      }
+      if (!isProbe && succeeded && provider && model) {
+        /* 0.15.0：成功三重对齐（清阶梯/解账户封锁/复位本机退避）统一在 store.recordSuccess */
+        health.recordSuccess(provider, model);
       }
     })();
   });
 
-  /** 路线是否在「429 冷却」里（限流类熔断未到期，或 5 分钟限流窗口未过）。
-   *  冷却中不代发「继续」：那一发就是给上游阶梯 +1 命中。 */
-  function routeRateCooling(provider, model) {
-    if (!provider || !model) return false;
-    const key = pairKey(provider, model);
-    const bk = breakers.get(key);
-    if (bk && Date.now() < bk.until && /RATE_LIMIT|QUOTA|TOO_MANY|429/i.test(String(bk.code ?? ""))) return true;
-    const rl = rateLimitedUntil.get(key);
-    return Boolean(rl && Date.now() < rl);
-  }
+  /* routeRateCooling 已搬至 route-health-store.js（0.15.0） */
 
   function throttleStatus() {
     const cfg = getCfg().throttle;
@@ -2534,13 +2689,15 @@ export function apply(ctx, rawConfig = {}) {
       counters: { switchesTotal, agentsTracked: agents.size },
       agents: agentRows(),
       recent,
-      breakers: breakerRows(),
+      breakers: health.breakerRows(),
       autoContinue: {
         enabled: cfg.autoContinue?.enabled === true,
         maxContinues: cfg.autoContinue?.maxContinues ?? 3,
         promptText: cfg.autoContinue?.promptText ?? "继续",
         actives: [...continuesBySession.entries()].map(([sessionId, rec]) => ({ sessionId, count: rec.count }))
       },
+      /* 0.14.0：恢复状态机视图（活跃/最近操作，per-session 串行审计） */
+      recovery: { active: recovery.activeCount(), rows: recovery.rows() },
       contentRescue: {
         enabled: cfg.contentRescue?.enabled !== false,
         actives: [...screeningRescue.entries()].map(([sessionId, rec]) => ({
@@ -2553,7 +2710,7 @@ export function apply(ctx, rawConfig = {}) {
           lastTo: rec.lastTo ?? null
         }))
       },
-      providers: knownProviders(),
+      providers: selector.knownProviders(),
       latency: latencyStatus(),
       autoShift: {
         enabled: cfg.autoShift?.enabled === true,
@@ -2565,25 +2722,25 @@ export function apply(ctx, rawConfig = {}) {
       throttle: throttleStatus(),
       /* 0.12.0：统一状态视图 + 被动样本（设置页展示「实测 TTFT / 成功率」） */
       states: (() => {
-        const keys = new Set([...breakers.keys(), ...routeSamples.keys()]);
+        const keys = health.trackedKeys();
         const rows = [];
         for (const key of keys) {
           const i = key.indexOf("\u0000");
           const provider = key.slice(0, i);
           const model = key.slice(i + 1);
-          const st = stateOf(provider, model);
+          const st = health.stateOf(provider, model);
           if (st.state === "unknown") continue;
           rows.push({ provider, model, ...st });
         }
         rows.sort((a, b) => String(a.state).localeCompare(String(b.state)) || String(a.provider).localeCompare(String(b.provider)));
         return rows.slice(0, 40);
       })(),
-      samples: [...routeSamples].slice(0, 40).map(([key, s]) => {
+      samples: health.samplesSnapshot().slice(0, 40).map(([key, s]) => {
         const i = key.indexOf("\u0000");
         return {
           provider: key.slice(0, i),
           model: key.slice(i + 1),
-          medianTtftMs: medianOf(s.ttft),
+          medianTtftMs: health.medianOf(s.ttft),
           ok: s.ok,
           fail: s.fail,
           fails: s.fails,
@@ -2615,8 +2772,8 @@ export function apply(ctx, rawConfig = {}) {
         async (req, res) => {
           if (req.method !== "GET") return send(res, 405, { ok: false, error: "只接受 GET" });
           const rows = await Promise.all(
-            knownProviders().map(async (provider) => {
-              const { ok, ids } = await providerModels(provider);
+            selector.knownProviders().map(async (provider) => {
+              const { ok, ids } = await selector.providerModels(provider);
               return { provider, ok, models: ids };
             })
           );
